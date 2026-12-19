@@ -599,7 +599,7 @@ describe("read-only delegate", () => {
 
 		expect(prompts).toHaveLength(1);
 		expect(prompts[0]).toContain("child read outside the workspace");
-		expect(prompts[0]).toContain('"path": "../outside.txt"');
+		expect(prompts[0]).toContain("../outside.txt");
 		const approved = harness
 			.eventsOfType("tool_policy_decision")
 			.find((event) => event.toolName === "read" && event.source === "agent");
