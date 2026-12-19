@@ -135,6 +135,13 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import {
+	appendGitCheckpointEntry,
+	createGitRewindExtension,
+	type GitCheckpointRecord,
+	GitFileRewind,
+	type GitRewindHost,
+} from "./git-rewind.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -631,6 +638,7 @@ export class AgentSession {
 	private _extensionErrorUnsubscriber?: () => void;
 	// Set by bindExtensions(): reload() restarts extensions only if the host started them.
 	private _extensionsBound = false;
+	private readonly _gitRewind: GitFileRewind;
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
@@ -657,6 +665,7 @@ export class AgentSession {
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
+		this._gitRewind = new GitFileRewind(this._cwd);
 		this._modelRuntime = config.modelRuntime;
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer) {
@@ -4592,7 +4601,12 @@ export class AgentSession {
 		}
 
 		this._extensionRunner = new ExtensionRunner(
-			extensionsResult.extensions,
+			[
+				...extensionsResult.extensions,
+				createGitRewindExtension(this._gitRewind, (record) => {
+					appendGitCheckpointEntry(this.sessionManager, record);
+				}),
+			],
 			extensionsResult.runtime,
 			this._cwd,
 			this.sessionManager,
@@ -5024,6 +5038,13 @@ export class AgentSession {
 				}
 			}
 
+			const rewind = await this._gitRewind.beforeTreeNavigation(
+				this._createGitRewindHost(abortController.signal),
+				targetId,
+				oldLeafId,
+			);
+			if (rewind.kind === "cancel") return { cancelled: true };
+
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
@@ -5093,6 +5114,11 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
+			await this._gitRewind.afterTreeNavigation(
+				this._createGitRewindHost(),
+				rewind.plan,
+				this.sessionManager.getLeafId(),
+			);
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.
 			this._branchSummaryAbortController = undefined;
@@ -5114,6 +5140,19 @@ export class AgentSession {
 			}
 			this._resolveIdleWaitIfIdle();
 		}
+	}
+
+	private _createGitRewindHost(signal?: AbortSignal): GitRewindHost {
+		const ctx = this._extensionRunner.createContext();
+		return {
+			manager: this.sessionManager,
+			ui: ctx.ui,
+			hasUI: ctx.hasUI,
+			appendCheckpoint: (record: GitCheckpointRecord) => {
+				appendGitCheckpointEntry(this.sessionManager, record);
+			},
+			...(signal ? { signal } : {}),
+		};
 	}
 
 	/**

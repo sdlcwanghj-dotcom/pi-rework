@@ -47,6 +47,10 @@ In `/tree`, select a user message to put its text back in the editor. Edit and s
 
 When you leave a branch, Pi can summarize it and attach that summary to the branch you enter. This preserves relevant work from the abandoned path without including every message from it.
 
+When the session's working directory is inside a git worktree, `/tree` also rewinds file state. Pi first saves the current workspace as a checkpoint, then shows the files that would change and asks before restoring the destination checkpoint. The checkpoint includes tracked files and untracked files that git does not ignore. It excludes ignored files, dependency directories, and secret-looking untracked files. Changes that another session or the user made outside this session are listed before confirmation. If the workspace changes while the prompt is open, Pi does not overwrite it.
+
+Restoring files does not move `HEAD`, switch branches, or change the git index. Pi stores checkpoints as unreferenced commits in the repository's object database and links them to the session from hidden `pi.git-checkpoint` entries. Outside a git worktree, `/tree` still navigates the conversation and reports that file rewind is unavailable.
+
 For the persisted tree and entry types, see [Session Format](session-format.md).
 
 ## Manage conversation context

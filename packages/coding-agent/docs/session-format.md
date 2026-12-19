@@ -173,6 +173,14 @@ Use `customType` to identify your extension's entries on reload. Interactive mod
 
 Pi stores [virtual model](virtual-models.md) router state as custom entries with `customType` `pi.virtual-model-state` and `data` `{ provider, modelId, state }`.
 
+Pi stores git file-rewind checkpoints as custom entries with `customType` `pi.git-checkpoint`. `data` names the unreferenced checkpoint commit and its tree, the `HEAD` at creation, the creation time, the session entry the file state belongs to (`anchorId`), and the worktree root and session scope the checkpoint applies to:
+
+```json
+{"type":"custom","id":"m3n4o5p6","parentId":"l2m3n4o5","timestamp":"2024-12-03T14:36:00.000Z","customType":"pi.git-checkpoint","data":{"checkpoint":"0123456789abcdef0123456789abcdef01234567","tree":"89abcdef0123456789abcdef0123456789abcdef","baseHead":"fedcba9876543210fedcba9876543210fedcba98","createdAt":"2024-12-03T14:36:00.000Z","anchorId":"l2m3n4o5","worktree":"/project","scope":""}}
+```
+
+Checkpoint objects live only in the repository's object database. Pi creates no refs for them and does not move `HEAD`, the current branch, or the user's index.
+
 ### CustomMessageEntry
 
 Extension-injected messages that DO participate in LLM context.
