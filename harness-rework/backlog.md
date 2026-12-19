@@ -8,6 +8,7 @@
 - [安全审批](safety-approval.md)：默认策略、沙箱和审批。
 - [Git 文件回溯](git-file-rewind.md)：把会话树导航和文件状态关联起来。
 - [记忆系统](memory-system.md)：常驻指令、压缩摘要、事实记录和跨会话记忆。
+- [四人并行协作](team-workflow.md)：分支、worktree、任务说明和合并顺序。
 
 ## 基线：pi 当前如何工作
 
