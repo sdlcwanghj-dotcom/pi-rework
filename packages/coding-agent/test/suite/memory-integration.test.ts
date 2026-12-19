@@ -1,8 +1,9 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import { readRecordedFileEffects, readTaskMemory, TASK_MEMORY_ENTRY_TYPE } from "../../src/core/memory/task-memory.ts";
+import { createDefaultToolPolicy } from "../../src/core/tool-policy.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { createMemoryExtension } from "../../src/extensions/memory/index.ts";
 import { createHarness, type Harness } from "./harness.ts";
@@ -183,6 +184,67 @@ describe("task memory integration", () => {
 			toolName: "bash",
 			decision: "deny",
 			rule: "non-interactive",
+		});
+	});
+
+	it("denies a network bash call non-interactively without memory or session side effects", async () => {
+		const defaultPolicy = createDefaultToolPolicy({ cwd: process.cwd() });
+		const harness = await createHarness({
+			initialActiveToolNames: ["task_memory", "bash"],
+			extensionFactories: [createMemoryExtension()],
+			toolPolicy: {
+				query: async (query) =>
+					query.toolName === "task_memory"
+						? { decision: "allow", reason: "memory update" }
+						: defaultPolicy.query(query),
+			},
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		const target = join(harness.tempDir, "network-denied.ts");
+		writeFileSync(target, "one\n");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("task_memory", {
+						addFacts: [
+							{
+								id: "f1",
+								statement: "network-denied.ts contains one",
+								sources: ["network-denied.ts"],
+								verifiedBy: "read it",
+							},
+						],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded"),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "curl https://example.com -o network-denied.ts" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("denied"),
+		]);
+
+		await harness.session.prompt("Record the fact");
+		const customBefore = harness.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "custom")
+			.map((entry) => entry.customType);
+		await harness.session.prompt("Try the network call");
+
+		const branch = harness.sessionManager.getBranch();
+		expect(readTaskMemory(branch).facts[0].status).toBe("verified");
+		expect(readFileSync(target, "utf8")).toBe("one\n");
+		expect(existsSync(target)).toBe(true);
+		expect([...readRecordedFileEffects(branch).values()].some((effect) => effect.toolName === "bash")).toBe(false);
+		const customAfter = branch.filter((entry) => entry.type === "custom").map((entry) => entry.customType);
+		expect(customAfter.slice(customBefore.length)).toEqual(["tool_policy_decision"]);
+		expect(harness.eventsOfType("tool_policy_decision").at(-1)).toMatchObject({
+			toolName: "bash",
+			decision: "deny",
+			rule: "non-interactive",
+			reason: expect.stringContaining("network"),
 		});
 	});
 
