@@ -17,7 +17,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName !== "bash") return undefined;
 
 		const command = typeof event.input.command === "string" ? event.input.command : "";
-		const isDangerous = dangerousPatterns.some((p) => p.test(command));
+		const isDangerous = dangerousPatterns.some((p: RegExp) => p.test(command));
 
 		if (isDangerous) {
 			if (!ctx.hasUI) {
