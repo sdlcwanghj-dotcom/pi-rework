@@ -488,7 +488,7 @@ describe("AgentSession codemode tool", () => {
 			(pi) => {
 				pi.on("tool_call", (event) => {
 					if (event.toolName === "echo" && (event.input as { text: string }).text === "forbidden") {
-						return { block: true, reason: "echo of forbidden text is blocked" };
+						return { decision: "deny", reason: "echo of forbidden text is blocked" };
 					}
 					return undefined;
 				});

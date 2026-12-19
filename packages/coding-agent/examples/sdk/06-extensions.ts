@@ -66,7 +66,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event) => {
 		console.log(\`[Extension] Tool: \${event.toolName}\`);
-		// Return { block: true, reason: "..." } to block execution
+		// Return { decision: "deny", reason: "..." } to block execution
 		return undefined;
 	});
 

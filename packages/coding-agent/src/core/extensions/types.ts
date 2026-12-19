@@ -9,6 +9,7 @@
  */
 
 import type {
+	Agent,
 	AgentMessage,
 	AgentTool,
 	AgentToolCallOutcome,
@@ -100,6 +101,7 @@ import type {
 	PowerShellToolInput,
 	ReadToolDetails,
 	ReadToolInput,
+	ToolName,
 	WriteToolInput,
 } from "../tools/index.ts";
 import type { ModelRoute, ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
@@ -111,6 +113,12 @@ export type {
 	SystemPromptModel,
 } from "../system-prompt.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
+export type {
+	AfterToolCallContext,
+	AfterToolCallResult,
+	BeforeToolCallContext,
+	BeforeToolCallResult,
+} from "@earendil-works/pi-agent-core";
 export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
 
 // ============================================================================
@@ -401,6 +409,10 @@ export interface ExecuteToolOptions {
 	signal?: AbortSignal;
 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
 	onUpdate?: AgentToolUpdateCallback;
+	/** Set by the extension tool context that runs a nested call; session tools should not pass it. */
+	callerToolName?: string;
+	/** Set by a child agent's hook; calls it makes through `ctx.executeTool()` belong to that agent. */
+	agentId?: string;
 }
 
 /**
@@ -408,12 +420,31 @@ export interface ExecuteToolOptions {
  * for running other tools through the same validation, hooks, and permission checks as
  * model-issued calls.
  *
+ * A tool that runs an `Agent` a child works in, such as a subagent tool, wraps that run in
+ * {@link ExtensionToolContext.runWithParent}: the child's calls are then decided and hooked like
+ * nested calls, below the call that runs this tool.
+ *
  * A tool wrapped with `wrapToolDefinition()` without a context factory, such as a built-in tool
  * created with `createBashTool()` and run in a plain `Agent` or called directly, gets no context.
  */
 export interface ExtensionToolContext extends ExtensionContext {
+	/** The id of the call that runs this tool, the parent of its nested and agent calls. */
+	readonly toolCallId: string;
+	/** The name of the tool this context runs, for reporting its calls' parent. */
+	readonly toolName: string;
+	/** The same session tools, for a child agent's `initialState.tools`. */
+	readonly sessionTools: readonly AgentTool[];
 	/** Tools {@link executeTool} can call. */
 	readonly tools: readonly AgentTool[];
+	/**
+	 * Wrap `run` so `agent`'s tool calls, the child working inside this tool, go through this
+	 * session's policy, hooks, and `tool_call` handlers below this tool's call. The agent's hooks are
+	 * restored afterwards. `name` identifies the child in `source: "agent"` calls (`agentId`), and is
+	 * generated when omitted. A tool can run several children under the same call, each with its own
+	 * `runWithParent`; their calls appear interleaved in the parent result's `nestedCalls`, told apart
+	 * by `agentId`.
+	 */
+	runWithParent<T>(agent: Agent, run: () => Promise<T>, name?: string): Promise<T>;
 	/**
 	 * Run another tool. The call gets the id `<calling id>/<n>`, and the `tool_call`, `tool_result`,
 	 * and `tool_execution_*` events carry `parentToolCallId`. It does not appear in the transcript;
@@ -560,6 +591,9 @@ export interface ToolAnnotations {
 	/** The tool reaches an open world of external entities, such as the web, rather than a closed domain. */
 	openWorldHint?: boolean;
 }
+
+/** What a tool declares it can do when it runs. Not a hint from its author, unlike {@link ToolAnnotations}. */
+export type ToolCapability = "read" | "write" | "execute" | "network";
 
 /** A group of related tools, such as the tools of one MCP server. Codemode tools list them together. */
 export interface ToolNamespace {
@@ -1248,15 +1282,18 @@ export type InputEventResult =
 // Tool Events
 // ============================================================================
 
+/** Where a tool call came from: the model, another tool (`ctx.executeTool()`), or an agent a tool started. */
+export type ToolCallSource = "model" | "nested" | "agent";
+
 interface ToolCallEventBase {
 	type: "tool_call";
 	/**
-	 * The call's id. For calls another tool made (with `parentToolCallId` set), pi assigns
-	 * `<parent id>/<n>`; such ids never appear as tool calls or tool results in the transcript, only
-	 * in the parent result's `nestedCalls` record.
+	 * The call's id. For calls another tool made, pi assigns `<parent id>/<n>`; such ids never appear
+	 * as tool calls or tool results in the transcript, only in the parent result's `nestedCalls`
+	 * record.
 	 */
 	toolCallId: string;
-	/** Set when another tool (for example a codemode script) issued this call. */
+	/** Set when another tool, or an agent it started, issued this call. */
 	parentToolCallId?: string;
 }
 
@@ -1322,12 +1359,126 @@ export type ToolCallEvent =
 	| LsToolCallEvent
 	| CustomToolCallEvent;
 
+/**
+ * Which call a tool call is, and the call that issued it.
+ *
+ * `toolCallId` and the input are resolved once, before the first `tool_call` handler or policy
+ * runs, so every later stage sees the same values. For calls another tool made through
+ * `ctx.executeTool()`, pi assigns `<parent id>/<n>`; such ids appear only in the parent result's
+ * `nestedCalls` record and the `tool_execution_*` events, never as tool calls or tool results in
+ * the transcript.
+ */
+export interface ToolCallScope {
+	/** The call's id. */
+	toolCallId: string;
+	/**
+	 * The tool call that issued this one. Set for calls another tool made through `ctx.executeTool()`
+	 * (`source` is `"nested"`) and for calls of an agent a tool started (`"agent"`).
+	 */
+	parentToolCallId?: string;
+	/** Who issued the call. */
+	source: ToolCallSource;
+	/**
+	 * The child agent that issued the call, for a call of an agent a tool started. Several agents can
+	 * run under one calling tool; this tells their calls apart.
+	 */
+	agentId?: string;
+	/** The tool's validated arguments, after earlier `tool_call` handlers mutated them. */
+	input: Record<string, unknown>;
+}
+
+/** A call another tool made through `ctx.executeTool()`, or an agent a tool started. */
+export interface ToolCallParent {
+	/** The call that issued this one. Its id is in `ToolCallScope.parentToolCallId`. */
+	toolName: string;
+	/** The calling tool's introspection. */
+	tool: Pick<ToolDefinition, "name" | "annotations" | "exposure" | "namespace">;
+}
+
+/** Which tool is called. */
+export interface ToolCallIdentity {
+	/** The tool's registered name, such as `"bash"` or an extension's tool. */
+	toolName: ToolName | string;
+}
+
+/** Where a call came from, and the call that issued it. */
+export interface ToolCallOrigin {
+	/** `"model"`, `"nested"` for `ctx.executeTool()`, or `"agent"` for an agent a tool started. */
+	source: ToolCallSource;
+	/** The call that issued this one, for `"nested"` and `"agent"`. */
+	parent?: ToolCallParent & { toolCallId: string };
+}
+
+/** What a tool call may reach: its declared capabilities and the paths its arguments name. */
+export interface ToolCapabilityQuery {
+	toolName: string;
+	source: ToolCallSource;
+	/** Declared for Pi's own tools by name. Empty for a tool's effects the policy does not know. */
+	capabilities: readonly ToolCapability[];
+	/**
+	 * Paths the call names, absolute; for example a file tool's `path` or the files a shell command
+	 * writes. Empty when the call names none the policy can decide.
+	 */
+	paths: readonly string[];
+}
+
+/**
+ * What a permission policy decided, and why. `confirm` asks the human; without one the call is denied.
+ * A `deny` with `terminate` also ends the run after the current batch when every call in it denies so.
+ */
+export type ToolPolicyDecision =
+	| { decision: "allow"; reason: string; rule?: string }
+	| { decision: "confirm"; reason: string; rule?: string }
+	| { decision: "deny"; reason: string; rule?: string; terminate?: boolean };
+
+/** The permission policy of a session. The deterministic default is `createDefaultToolPolicy()` in `core/tool-policy.ts`. */
+export interface ToolPolicy {
+	query(query: ToolCapabilityQuery): ToolPolicyDecision | Promise<ToolPolicyDecision>;
+}
+
+/** A policy a session reads when a call starts, for a host that replaces its policy at runtime. */
+export type ToolPolicyAccessor = () => ToolPolicy | undefined;
+
+/** A tool's call before it runs: what an extension sees before the policy and `tool_call` handlers. */
+export interface PreToolExecuteEvent extends ToolCallIdentity, ToolCallScope {
+	type: "pre_tool_execute";
+	/** Declared for Pi's own tools by name; empty for a tool's effects the policy does not know. */
+	capabilities: readonly ToolCapability[];
+	/** The agent session's call origin, with the parent call for nested and agent calls. */
+	origin: ToolCallOrigin;
+	/** The session's working directory. */
+	cwd: string;
+	/** The tool definition and its author's hints. Hints are not policy inputs. */
+	tool: Pick<ToolDefinition, "name" | "annotations" | "exposure" | "namespace">;
+	/** The session: modes, UI, and the branch the call belongs to. */
+	context: ExtensionContext;
+}
+
+/** A write tool's call before it changes a file, for example to checkpoint the workspace. */
+export interface PreToolWriteEvent extends ToolCallIdentity, ToolCallScope {
+	type: "pre_tool_write";
+	/** Absolute path the call writes. */
+	path: string;
+	origin: ToolCallOrigin;
+	cwd: string;
+	tool: Pick<ToolDefinition, "name" | "annotations" | "exposure" | "namespace">;
+	context: ExtensionContext;
+}
+
+/** Runs a hook for tool execution and writes. */
+export interface ToolLifecycleHooks {
+	preToolExecute?(event: PreToolExecuteEvent): void | Promise<void>;
+	preToolWrite?(event: PreToolWriteEvent): void | Promise<void>;
+}
+
 interface ToolResultEventBase {
 	type: "tool_result";
 	/** The call's id; `<parent id>/<n>` for nested calls, see `ToolCallEvent`. */
 	toolCallId: string;
 	/** Set when another tool (for example a codemode script) issued this call. */
 	parentToolCallId?: string;
+	/** The child agent that issued the call, when a tool started one; several agents can run under one tool. */
+	agentId?: string;
 	input: Record<string, unknown>;
 	content: (TextContent | ImageContent)[];
 	/**
@@ -1492,6 +1643,8 @@ export type ExtensionEvent =
 	| UserBashEvent
 	| InputEvent
 	| ToolCallEvent
+	| PreToolExecuteEvent
+	| PreToolWriteEvent
 	| ToolResultEvent;
 
 // ============================================================================
@@ -1509,16 +1662,15 @@ export type BeforeProviderRequestEventResult = unknown;
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 
-export interface ToolCallEventResult {
-	/** Block tool execution. To modify arguments, mutate `event.input` in place instead. */
-	block?: boolean;
-	reason?: string;
-	/**
-	 * Hint that the agent should stop after the current tool batch when this call is blocked.
-	 * Early termination only happens when every finalized tool result in the batch sets this to true.
-	 */
-	terminate?: boolean;
-}
+/**
+ * What a `tool_call` handler decides. An error thrown by a handler blocks the call with its error.
+ * `confirm` means the handler wants the human's answer; the session asks once for the call unless
+ * the policy already denies it. Handler decisions only tighten: `deny` beats `confirm` beats `allow`.
+ */
+export type ToolCallEventResult =
+	| { decision: "allow"; reason?: string }
+	| { decision: "confirm"; reason?: string }
+	| { decision: "deny"; reason?: string; terminate?: boolean };
 
 /** Result from user_bash event handler */
 export type UserBashEventResult =
@@ -1742,6 +1894,10 @@ export interface ExtensionAPI {
 	on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
 	on(event: "thinking_level_select", handler: ExtensionHandler<ThinkingLevelSelectEvent>): () => void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
+	/** Run before the policy and `tool_call` handlers, and answer nothing. */
+	on(event: "pre_tool_execute", handler: ExtensionHandler<PreToolExecuteEvent>): () => void;
+	/** Run after a write call is allowed and before the tool executes. */
+	on(event: "pre_tool_write", handler: ExtensionHandler<PreToolWriteEvent>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): () => void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): () => void;
@@ -2299,6 +2455,17 @@ export interface ExtensionContextActions {
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
 	getCallableTools?: () => readonly AgentTool[];
+	/**
+	 * Backs `ExtensionToolContext.runWithParent()`: runs `run` with `agent`'s tool calls reported below
+	 * the call `callerId` that runs the tool named `callerToolName`, identified in the trace as `agentId`.
+	 */
+	runWithToolParent?: <T>(
+		callerId: string,
+		callerToolName: string,
+		agent: Agent,
+		run: () => Promise<T>,
+		agentId: string,
+	) => Promise<T>;
 }
 
 /**

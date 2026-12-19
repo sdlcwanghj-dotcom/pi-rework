@@ -26,7 +26,7 @@ function createRunner(tools: AgentTool[], options: { sequential?: boolean } = {}
 	const host: NestedToolCallHost = {
 		getTools: () => tools,
 		isSequential: () => options.sequential ?? false,
-		runToolCall: async (toolCall, _parentId, signal, onUpdate) => {
+		runToolCall: async (toolCall, _parentId, _callerToolName, signal, onUpdate) => {
 			const tool = tools.find((candidate) => candidate.name === toolCall.name);
 			if (!tool) {
 				return {

@@ -51,13 +51,13 @@ export default function (pi: ExtensionAPI) {
 
 		if (isDangerous) {
 			if (!ctx.hasUI) {
-				return { block: true, reason: "Dangerous command blocked (no UI)" };
+				return { decision: "deny", reason: "Dangerous command blocked (no UI)" };
 			}
 
 			const choice = await ctx.ui.select(`Dangerous command: ${command}`, ["Allow", "Block"]);
 			if (choice !== "Allow") {
 				ctx.ui.notify("Command blocked by user", "warning");
-				return { block: true, reason: "Blocked by user" };
+				return { decision: "deny", reason: "Blocked by user" };
 			}
 			ctx.ui.notify("Command allowed", "info");
 		}

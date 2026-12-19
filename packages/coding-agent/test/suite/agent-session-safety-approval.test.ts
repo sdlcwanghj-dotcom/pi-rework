@@ -1,0 +1,654 @@
+import { Agent, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
+import { Type } from "typebox";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
+import type { ExtensionToolContext, ToolPolicy } from "../../src/core/extensions/types.ts";
+import { convertToLlm } from "../../src/core/messages.ts";
+import { createHarness, createTestUiContext, getAssistantTexts, type Harness } from "./harness.ts";
+
+function echoTool(): AgentTool {
+	return {
+		name: "echo",
+		label: "echo",
+		description: "Echoes text.",
+		parameters: Type.Object({ text: Type.String() }),
+		execute: async (_id: string, params: unknown): Promise<AgentToolResult<unknown>> => {
+			const { text } = params as { text: string };
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	};
+}
+
+function policy(query: ToolPolicy["query"]): ToolPolicy & { queries: Parameters<ToolPolicy["query"]>[0][] } {
+	const queries: Parameters<ToolPolicy["query"]>[0][] = [];
+	return {
+		queries,
+		query: async (input) => {
+			queries.push(input);
+			return query(input);
+		},
+	};
+}
+
+function lastResult(harness: Harness): ToolResultMessage {
+	const result = harness.session.messages.findLast(
+		(message): message is ToolResultMessage => message.role === "toolResult",
+	);
+	if (!result) throw new Error("No tool result");
+	return result;
+}
+
+function resultText(result: ToolResultMessage): string {
+	return result.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join("\n");
+}
+
+function nestedRecords(harness: Harness) {
+	return (
+		harness.session.messages.findLast(
+			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolName === "delegate",
+		)?.nestedCalls?.calls ?? []
+	);
+}
+
+function decisions(harness: Harness): Extract<AgentSessionEvent, { type: "tool_policy_decision" }>[] {
+	return harness.eventsOfType("tool_policy_decision");
+}
+
+async function runEcho(harness: Harness): Promise<void> {
+	harness.setResponses([
+		fauxAssistantMessage([fauxToolCall("echo", { text: "hi" })], { stopReason: "toolUse" }),
+		fauxAssistantMessage("done"),
+	]);
+	await harness.session.prompt("go");
+}
+
+describe("AgentSession safety approval interface", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	it("runs an allowed call and records the deciding rule", async () => {
+		const toolPolicy = policy(() => ({ decision: "allow", reason: "in the workspace", rule: "workspace" }));
+		const harness = await createHarness({ tools: [echoTool()], toolPolicy });
+		harnesses.push(harness);
+
+		await runEcho(harness);
+
+		expect(resultText(lastResult(harness))).toBe("hi");
+		expect(toolPolicy.queries).toEqual([{ toolName: "echo", source: "model", capabilities: [], paths: [] }]);
+		expect(decisions(harness)).toEqual([
+			{
+				type: "tool_policy_decision",
+				toolCallId: expect.any(String),
+				toolName: "echo",
+				source: "model",
+				decision: "allow",
+				reason: "in the workspace",
+				rule: "workspace",
+			},
+		]);
+	});
+
+	it("denies a call before it runs and reports the reason", async () => {
+		let ran = false;
+		const harness = await createHarness({
+			tools: [
+				{
+					...echoTool(),
+					execute: async (): Promise<AgentToolResult<unknown>> => {
+						ran = true;
+						return { content: [{ type: "text", text: "ran" }], details: {} };
+					},
+				},
+			],
+			toolPolicy: policy(() => ({ decision: "deny", reason: "outside the workspace", rule: "outside" })),
+		});
+		harnesses.push(harness);
+
+		await runEcho(harness);
+
+		expect(ran).toBe(false);
+		expect(lastResult(harness).isError).toBe(true);
+		expect(resultText(lastResult(harness))).toContain("outside the workspace");
+		expect(decisions(harness)).toMatchObject([
+			{ decision: "deny", reason: "outside the workspace", rule: "outside" },
+		]);
+	});
+
+	it("denies a confirm without an interactive UI", async () => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			toolPolicy: policy(() => ({ decision: "confirm", reason: "needs approval", rule: "danger" })),
+		});
+		harnesses.push(harness);
+
+		await runEcho(harness);
+
+		expect(lastResult(harness).isError).toBe(true);
+		expect(resultText(lastResult(harness))).toContain("needs approval");
+		expect(resultText(lastResult(harness))).toContain("denied by default");
+		expect(decisions(harness)).toMatchObject([
+			{ decision: "deny", rule: "non-interactive", reason: expect.stringContaining("needs approval") },
+		]);
+	});
+
+	it.each([
+		["Allow once", false, "allow", "hi"],
+		["Deny", true, "deny", undefined],
+	])("asks a person to confirm and handles %s", async (choice, isError, decision, text) => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			toolPolicy: policy(() => ({ decision: "confirm", reason: "needs approval", rule: "danger" })),
+		});
+		harnesses.push(harness);
+		const prompts: string[] = [];
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				select: async (title) => {
+					prompts.push(title);
+					return choice;
+				},
+			}),
+		});
+
+		await runEcho(harness);
+
+		const result = lastResult(harness);
+		expect(result.isError).toBe(isError);
+		if (text) expect(resultText(result)).toBe(text);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("needs approval");
+		expect(prompts[0]).toContain('"text": "hi"');
+		expect(decisions(harness)).toMatchObject([{ decision, rule: choice === "Allow once" ? "danger" : "human" }]);
+	});
+
+	it("lets a tool_call handler deny an allowed call", async () => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			toolPolicy: policy(() => ({ decision: "allow", reason: "in the workspace", rule: "workspace" })),
+			extensionFactories: [
+				(pi) => {
+					pi.on("tool_call", () => ({ decision: "deny", reason: "blocked by handler" }));
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		await runEcho(harness);
+
+		expect(lastResult(harness).isError).toBe(true);
+		expect(resultText(lastResult(harness))).toContain("blocked by handler");
+		expect(decisions(harness)).toMatchObject([{ decision: "deny", reason: "blocked by handler" }]);
+	});
+
+	it("runs a throwing tool_call handler as a deny", async () => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			extensionFactories: [
+				(pi) => {
+					pi.on("tool_call", () => {
+						throw new Error("handler failed");
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		await runEcho(harness);
+
+		expect(lastResult(harness).isError).toBe(true);
+		expect(resultText(lastResult(harness))).toContain("handler failed");
+	});
+
+	it("routes ctx.executeTool() calls through the policy as nested calls", async () => {
+		const executes: ExtensionToolContext[] = [];
+		const nested: { calls: string[]; parents: (string | undefined)[] } = { calls: [], parents: [] };
+		const toolPolicy = policy(({ source }) => ({ decision: source === "nested" ? "deny" : "allow", reason: source }));
+		const harness = await createHarness({
+			initialActiveToolNames: ["orchestrate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "orchestrate",
+						label: "orchestrate",
+						description: "Calls echo.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> => {
+							executes.push(ctx);
+							const outcome = await ctx.executeTool("echo", { text: "nested" });
+							return outcome.result;
+						},
+					});
+					pi.on("tool_call", (event) => {
+						nested.calls.push(event.toolName);
+						nested.parents.push(event.parentToolCallId);
+					});
+				},
+			],
+			toolPolicy,
+		});
+		harnesses.push(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("orchestrate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		expect(toolPolicy.queries.map(({ toolName, source }) => [toolName, source])).toEqual([
+			["orchestrate", "model"],
+			["echo", "nested"],
+		]);
+		expect(nested.calls).toEqual(["orchestrate", "echo"]);
+		expect(nested.parents[0]).toBeUndefined();
+		expect(nested.parents[1]).toBe(executes[0]?.toolCallId);
+		expect(executes[0]?.toolName).toBe("orchestrate");
+		expect(resultText(lastResult(harness))).toContain("nested");
+		expect(decisions(harness).map(({ toolName, source }) => [toolName, source])).toEqual([
+			["orchestrate", "model"],
+			["echo", "nested"],
+		]);
+	});
+
+	it("reports pre_tool_execute before the policy, with the call's origin", async () => {
+		const events: string[] = [];
+		const harness = await createHarness({
+			initialActiveToolNames: ["orchestrate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "orchestrate",
+						label: "orchestrate",
+						description: "Calls echo.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx) => {
+							const outcome = await ctx.executeTool("echo", { text: "nested" });
+							return outcome.result;
+						},
+					});
+					pi.on("pre_tool_execute", (event) => {
+						events.push(`${event.toolName}:${event.source}:${event.origin.parent?.toolName ?? "none"}`);
+					});
+				},
+			],
+			toolPolicy: policy(({ source }) => {
+				events.push(`policy:${source}`);
+				return { decision: "allow", reason: source };
+			}),
+		});
+		harnesses.push(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("orchestrate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		expect(events).toEqual(["orchestrate:model:none", "policy:model", "echo:nested:orchestrate", "policy:nested"]);
+	});
+
+	it("routes a child agent's calls through runWithParent as agent calls", async () => {
+		const seen: { toolName: string; source: string; parent?: string; parentTool?: string }[] = [];
+		const toolPolicy = policy(({ toolName, source }) => ({ decision: "allow", reason: `${toolName}:${source}` }));
+		const harness = await createHarness({
+			initialActiveToolNames: ["delegate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "delegate",
+						label: "delegate",
+						description: "Runs a child agent.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> => {
+							const agent = new Agent({
+								initialState: { systemPrompt: "", tools: [...ctx.sessionTools], model: harness.getModel() },
+								getApiKey: () => "faux-key",
+								convertToLlm,
+								streamFn: streamSimple,
+							});
+							await ctx.runWithParent(agent, () => agent.prompt("child"));
+							return { content: [{ type: "text", text: "delegated" }], details: {} };
+						},
+					});
+					pi.on("pre_tool_execute", (event) => {
+						seen.push({
+							toolName: event.toolName,
+							source: event.source,
+							parent: event.parentToolCallId,
+							parentTool: event.origin.parent?.toolName,
+						});
+					});
+				},
+			],
+			toolPolicy,
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("delegate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "from child" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("child done"),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		const agentCall = seen.find((event) => event.toolName === "echo");
+		expect(agentCall).toMatchObject({ source: "agent", parentTool: "delegate" });
+		expect(agentCall?.parent).toMatch(/^tool:/);
+		expect(toolPolicy.queries.map(({ toolName, source }) => [toolName, source])).toEqual([
+			["delegate", "model"],
+			["echo", "agent"],
+		]);
+		expect(decisions(harness).map(({ toolName, source, agentId }) => [toolName, source, agentId])).toEqual([
+			["delegate", "model", undefined],
+			["echo", "agent", expect.any(String)],
+		]);
+		expect(nestedRecords(harness)).toEqual([
+			expect.objectContaining({ name: "echo", agentId: "agent-1", status: "ok", arguments: { text: "from child" } }),
+		]);
+	});
+
+	it("keeps a child agent's own before/after hooks under the session's", async () => {
+		const log: string[] = [];
+		const harness = await createHarness({
+			initialActiveToolNames: ["delegate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "delegate",
+						label: "delegate",
+						description: "Runs a child agent with its own hooks.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> => {
+							const agent = new Agent({
+								initialState: { systemPrompt: "", tools: [...ctx.sessionTools], model: harness.getModel() },
+								getApiKey: () => "faux-key",
+								convertToLlm,
+								streamFn: streamSimple,
+							});
+							agent.beforeToolCall = async ({ toolCall }) => {
+								log.push(`child-before:${toolCall.name}`);
+								return undefined;
+							};
+							agent.afterToolCall = async ({ toolCall }) => {
+								log.push(`child-after:${toolCall.name}`);
+								return undefined;
+							};
+							await ctx.runWithParent(agent, () => agent.prompt("child"));
+							return { content: [{ type: "text", text: "delegated" }], details: {} };
+						},
+					});
+				},
+			],
+			toolPolicy: policy(() => ({ decision: "allow", reason: "test" })),
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("delegate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "from child" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("child done"),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(log).toEqual(["child-before:echo", "child-after:echo"]);
+		expect(decisions(harness).map(({ toolName, source }) => [toolName, source])).toEqual([
+			["delegate", "model"],
+			["echo", "agent"],
+		]);
+	});
+
+	it("leaves a child agent's own hook assignment in place after the wrap", async () => {
+		let childAgent: Agent | undefined;
+		const order: string[] = [];
+		const harness = await createHarness({
+			initialActiveToolNames: ["delegate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "delegate",
+						label: "delegate",
+						description: "Runs a child agent twice.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> => {
+							childAgent = new Agent({
+								initialState: { systemPrompt: "", tools: [...ctx.sessionTools], model: harness.getModel() },
+								getApiKey: () => "faux-key",
+								convertToLlm,
+								streamFn: streamSimple,
+							});
+							childAgent.beforeToolCall = async ({ toolCall }) => {
+								order.push(`guard:${toolCall.name}`);
+								return undefined;
+							};
+							const child = childAgent;
+							await ctx.runWithParent(child, () => child.prompt("first"), "first");
+							await ctx.runWithParent(child, () => child.prompt("second"), "second");
+							return { content: [{ type: "text", text: "delegated" }], details: {} };
+						},
+					});
+				},
+			],
+			toolPolicy: policy(() => ({ decision: "allow", reason: "test" })),
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("delegate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "a" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("first done"),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "b" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("second done"),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(order).toEqual(["guard:echo", "guard:echo"]);
+		expect(
+			decisions(harness)
+				.filter((event) => event.toolName === "echo")
+				.map((event) => event.agentId),
+		).toEqual(["first", "second"]);
+	});
+
+	it("tells apart child agents of one call in the trace", async () => {
+		const toolPolicy = policy(({ toolName, source }) => ({ decision: "allow", reason: `${toolName}:${source}` }));
+		const harness = await createHarness({
+			initialActiveToolNames: ["delegate"],
+			extensionFactories: [
+				(pi) => {
+					pi.registerTool({ ...echoTool(), exposure: "deferred" });
+					pi.registerTool({
+						name: "delegate",
+						label: "delegate",
+						description: "Runs two child agents.",
+						parameters: Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<unknown>> => {
+							const runChild = (name: string, text: string) => {
+								const agent = new Agent({
+									initialState: { systemPrompt: "", tools: [...ctx.sessionTools], model: harness.getModel() },
+									getApiKey: () => "faux-key",
+									convertToLlm,
+									streamFn: streamSimple,
+								});
+								return ctx.runWithParent(agent, () => agent.prompt(text), name);
+							};
+							// The faux provider answers calls in order and is not safe for two runs at once.
+							await runChild("left", "first");
+							await runChild("right", "second");
+							return { content: [{ type: "text", text: "delegated" }], details: {} };
+						},
+					});
+				},
+			],
+			toolPolicy,
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("delegate", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "a" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("left done"),
+			fauxAssistantMessage([fauxToolCall("echo", { text: "b" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("right done"),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(
+			harness
+				.eventsOfType("tool_policy_decision")
+				.filter((event) => event.toolName === "echo")
+				.map((event) => event.agentId),
+		).toEqual(["left", "right"]);
+		expect(nestedRecords(harness).map(({ name, agentId, status }) => [name, agentId, status])).toEqual([
+			["echo", "left", "ok"],
+			["echo", "right", "ok"],
+		]);
+	});
+
+	it("runs pre_tool_write only for an allowed write, with its absolute path", async () => {
+		const writes: { toolName: string; path: string; source: string }[] = [];
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "write",
+					label: "write",
+					description: "Writes a file.",
+					parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+					execute: async (): Promise<AgentToolResult<unknown>> => ({
+						content: [{ type: "text", text: "written" }],
+						details: {},
+					}),
+				},
+			],
+			extensionFactories: [
+				(pi) => {
+					pi.on("pre_tool_write", (event) => {
+						writes.push({ toolName: event.toolName, path: event.path, source: event.source });
+					});
+				},
+			],
+			toolPolicy: policy(() => ({ decision: "allow", reason: "in the workspace", rule: "workspace" })),
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: "notes.txt", content: "x" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		expect(writes).toEqual([{ toolName: "write", path: `${harness.tempDir}/notes.txt`, source: "model" }]);
+		expect(getAssistantTexts(harness)).toContain("done");
+	});
+
+	it("runs no pre_tool_write hooks for a denied write", async () => {
+		const writes: string[] = [];
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "write",
+					label: "write",
+					description: "Writes a file.",
+					parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+					execute: async (): Promise<AgentToolResult<unknown>> => ({
+						content: [{ type: "text", text: "written" }],
+						details: {},
+					}),
+				},
+			],
+			extensionFactories: [
+				(pi) => {
+					pi.on("pre_tool_write", (event) => {
+						writes.push(event.path);
+					});
+				},
+			],
+			toolPolicy: policy(() => ({ decision: "deny", reason: "outside the workspace", rule: "outside" })),
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: "notes.txt", content: "x" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		expect(writes).toEqual([]);
+		expect(lastResult(harness).isError).toBe(true);
+	});
+
+	it("adds the tool's declared capability and write path to the policy query", async () => {
+		const queries: { capabilities: readonly string[]; paths: readonly string[] }[] = [];
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "write",
+					label: "write",
+					description: "Writes a file.",
+					parameters: Type.Object({ path: Type.String(), content: Type.String() }),
+					execute: async (): Promise<AgentToolResult<unknown>> => ({
+						content: [{ type: "text", text: "written" }],
+						details: {},
+					}),
+				},
+			],
+			toolPolicy: policy(({ capabilities, paths }) => {
+				queries.push({ capabilities, paths });
+				return { decision: "allow", reason: "test" };
+			}),
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: "../outside.txt", content: "x" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("go");
+
+		expect(queries).toHaveLength(1);
+		expect(queries[0]?.capabilities).toEqual(["write"]);
+		expect(queries[0]?.paths).toHaveLength(1);
+		expect(queries[0]?.paths[0]).toMatch(/outside\.txt$/);
+	});
+
+	it("keeps a tool_call handler's terminate hint on a deny", async () => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			extensionFactories: [
+				(pi) => {
+					pi.on("tool_call", () => ({ decision: "deny", reason: "stop here", terminate: true }));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("echo", { text: "hi" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("should not run"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(harness.getPendingResponseCount()).toBe(1);
+		expect(getAssistantTexts(harness)).not.toContain("should not run");
+	});
+});

@@ -712,6 +712,7 @@ async function prepareToolCall(
 	config: ToolCallHooks,
 	signal: AbortSignal | undefined,
 	tools: readonly AgentTool<any>[] = currentContext.tools ?? [],
+	parentToolCallId?: string,
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
 	// Once aborted, skip preparation and the hooks; callers still record this result, so no call
 	// is left without one (#9986).
@@ -741,6 +742,7 @@ async function prepareToolCall(
 					toolCall,
 					args: validatedArgs,
 					context: currentContext,
+					...(parentToolCallId ? { parentToolCallId } : {}),
 				},
 				signal,
 			);
@@ -793,6 +795,8 @@ function emitToolExecutionUpdate(toolCall: AgentToolCall, emit: AgentEventSink):
 export interface RunToolCallOptions extends ToolCallHooks {
 	/** Tools the call resolves against. */
 	tools: readonly AgentTool<any>[];
+	/** The tool call that issued this call, when a tool issued it. */
+	parentToolCallId?: string;
 	/** Passed to the hooks as the message that issued the call. */
 	assistantMessage: AssistantMessage;
 	/** Passed to the hooks as the current agent context. */
@@ -813,7 +817,15 @@ export interface RunToolCallOptions extends ToolCallHooks {
  */
 export async function runToolCall(toolCall: AgentToolCall, options: RunToolCallOptions): Promise<AgentToolCallOutcome> {
 	const { assistantMessage, context, signal } = options;
-	const preparation = await prepareToolCall(context, assistantMessage, toolCall, options, signal, options.tools);
+	const preparation = await prepareToolCall(
+		context,
+		assistantMessage,
+		toolCall,
+		options,
+		signal,
+		options.tools,
+		options.parentToolCallId,
+	);
 	if (preparation.kind === "immediate") {
 		return { toolCall, result: preparation.result, isError: preparation.isError };
 	}

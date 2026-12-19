@@ -284,7 +284,7 @@ describe("AgentSession model and extension characterization", () => {
 			tools: [echoTool],
 			extensionFactories: [
 				(pi) => {
-					pi.on("tool_call", async () => ({ block: true, reason: "Blocked by test" }));
+					pi.on("tool_call", async () => ({ decision: "deny", reason: "Blocked by test" }));
 				},
 			],
 		});

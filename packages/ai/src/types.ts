@@ -651,6 +651,12 @@ export interface AssistantMessage {
 export interface NestedToolCallRecord {
 	id: string;
 	name: string;
+	/**
+	 * The child agent that made the call, when a tool started one with `ctx.runWithParent()`.
+	 * Calls of concurrent child agents under one parent call appear interleaved in `calls`; this tells
+	 * them apart. Undefined for calls made directly by the calling tool through `ctx.executeTool()`.
+	 */
+	agentId?: string;
 	/** Omitted when over the size limits; `argumentsBytes` then gives their size. */
 	arguments?: JsonObject;
 	/** UTF-8 size of the arguments as JSON, set when `arguments` is omitted. */
