@@ -96,6 +96,7 @@ import {
 	type MessageEndEvent,
 	type MessageStartEvent,
 	type MessageUpdateEvent,
+	type PreToolExecuteEvent,
 	type ReplacedSessionContext,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
@@ -103,6 +104,11 @@ import {
 	type SessionCompactFailedEvent,
 	type SessionStartEvent,
 	type ShutdownHandler,
+	type ToolCallEventResult,
+	type ToolCallOrigin,
+	type ToolCallParent,
+	type ToolCallSource,
+	type ToolCapability,
 	type ToolDefinition,
 	type ToolExecutionEndEvent,
 	type ToolExecutionStartEvent,
@@ -110,6 +116,9 @@ import {
 	type ToolExposure,
 	type ToolInfo,
 	type ToolLoadout,
+	type ToolPolicy,
+	type ToolPolicyAccessor,
+	type ToolPolicyDecision,
 	type TreePreparation,
 	type TurnStartEvent,
 	wrapRegisteredTools,
@@ -150,6 +159,7 @@ import {
 } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
+import { resolveToCwd } from "./tools/path-utils.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
@@ -198,6 +208,28 @@ export function parseSkillBlock(text: string): ParsedSkillBlock | null {
 		content: match[3],
 		userMessage: match[4]?.trim() || undefined,
 	};
+}
+
+/** The stronger of two decisions: deny, then confirm, then allow. A hook's decision can only tighten a policy's. */
+/** A tool result's text; a child agent's recorded call keeps it as its error. */
+function toolResultText(result: { content?: readonly { type: string; text?: string }[] }): string {
+	return (result.content ?? [])
+		.filter((part) => part.type === "text")
+		.map((part) => part.text ?? "")
+		.join("\n");
+}
+
+function strongDecision(policy: ToolPolicyDecision, hook: ToolCallEventResult | undefined): ToolPolicyDecision {
+	if (!hook || hook.decision === "allow") return policy;
+	if (hook.decision === "deny") {
+		return {
+			decision: "deny",
+			reason: hook.reason ?? policy.reason,
+			...(hook.terminate ? { terminate: true } : {}),
+		};
+	}
+	if (policy.decision === "deny") return policy;
+	return { decision: "confirm", reason: hook.reason ?? policy.reason };
 }
 
 /** Tool execution events of calls a tool made through `ctx.executeTool()` carry `parentToolCallId`. */
@@ -249,7 +281,19 @@ export type AgentSessionEvent =
 			reason: "manual" | "threshold" | "overflow";
 	  }
 	| { type: "summarization_retry_finished" }
-	| { type: "bash_execution_update"; id?: string; delta: string };
+	| { type: "bash_execution_update"; id?: string; delta: string }
+	| {
+			/** A tool call's policy decision and the rule behind it, before the call runs or is blocked. */
+			type: "tool_policy_decision";
+			toolCallId: string;
+			toolName: string;
+			source: ToolCallSource;
+			/** The child agent that issued the call, for `source: "agent"`. */
+			agentId?: string;
+			decision: ToolPolicyDecision["decision"];
+			reason: string;
+			rule?: string;
+	  };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -312,6 +356,12 @@ export interface AgentSessionConfig {
 	extensionRunnerRef?: { current?: ExtensionRunner };
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
+	/**
+	 * The permission policy for tool calls. Without one every call is allowed; `pi` passes the
+	 * deterministic default policy. Tool calls of an agent a tool starts read it from the parent
+	 * session, so a subagent inherits the policy.
+	 */
+	toolPolicy?: ToolPolicy | ToolPolicyAccessor;
 }
 
 export interface ExtensionBindings {
@@ -515,6 +565,15 @@ export class AgentSession {
 	private _excludedTools?: (name: string) => boolean;
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
+	private _toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	/** Source of each tool call in flight, so calls of a child agent report `agent` and its nested calls inherit it. */
+	private readonly _callSources = new Map<string, { source: ToolCallSource; agentId: string }>();
+	/** Registered name of each tool call in flight, for the parent of a call whose host names no caller tool. */
+	private readonly _callToolNames = new Map<string, string>();
+	/** Generated ids of child agents that `runWithParent` started without a name. */
+	private _agentCounter = 0;
+	/** Bumped after each confirm, so a finishing earlier confirm does not resume parallel execution under a later one. */
+	private _confirmGeneration = 0;
 	private _extensionUIContext?: ExtensionUIContext;
 	private _extensionMode: ExtensionMode = "print";
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
@@ -567,6 +626,7 @@ export class AgentSession {
 		this._excludedTools = config.excludedToolNames ? createToolNameMatcher(config.excludedToolNames) : undefined;
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
+		this._toolPolicy = config.toolPolicy;
 
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
@@ -585,96 +645,6 @@ export class AgentSession {
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
 	}
 
-	get modelRuntime(): ModelRuntime {
-		return this._modelRuntime;
-	}
-
-	private async _getRequiredRequestAuth(
-		model: Model<any>,
-		signal?: AbortSignal,
-	): Promise<{
-		model: Model<any>;
-		apiKey?: string;
-		headers?: Record<string, string>;
-		env?: Record<string, string>;
-	}> {
-		let result: AuthResult | undefined;
-		try {
-			result = await this._modelRuntime.getAuth(model, { signal });
-		} catch (error) {
-			const cause = error instanceof Error ? error.cause : undefined;
-			if (cause instanceof Error && cause.message === "authHeader requires a resolved API key") {
-				throw new Error(formatNoApiKeyFoundMessage(model.provider));
-			}
-			throw error;
-		}
-		if (result && (result.auth.apiKey || result.auth.headers)) {
-			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
-			return {
-				model: requestModel,
-				apiKey: result.auth.apiKey,
-				headers: withoutDeletedHeaders(result.auth.headers),
-				env: result.env,
-			};
-		}
-
-		const isOAuth = this._modelRuntime.isUsingOAuth(model.provider);
-		if (isOAuth) {
-			throw new Error(
-				`Authentication failed for "${model.provider}". ` +
-					`Credentials may have expired or network is unavailable. ` +
-					`Run '/login ${model.provider}' to re-authenticate.`,
-			);
-		}
-		throw new Error(formatNoApiKeyFoundMessage(model.provider));
-	}
-
-	private async _getSummarizationRequestAuth(
-		selectedModel: Model<any>,
-		signal?: AbortSignal,
-	): Promise<{
-		model: Model<any>;
-		apiKey?: string;
-		headers?: Record<string, string>;
-		env?: Record<string, string>;
-		thinkingLevel: ThinkingLevel;
-	}> {
-		// Route a virtual model first: summaries size their input and output from the model they get.
-		const { model, thinkingLevel } = isVirtualModel(selectedModel)
-			? await this._modelRuntime.resolveModel(selectedModel, convertToLlm(this.messages), {
-					reason: "direct",
-					thinkingLevel: this.thinkingLevel,
-					signal,
-				})
-			: { model: selectedModel, thinkingLevel: this.thinkingLevel };
-		if (this.agent.streamFunction === streamSimple) {
-			return { ...(await this._getRequiredRequestAuth(model, signal)), thinkingLevel };
-		}
-		if (runtimeStreamFunctions.get(this.agent.streamFunction) === this._modelRuntime) {
-			return { model, thinkingLevel };
-		}
-
-		try {
-			const result = await this._modelRuntime.getAuth(model, { signal });
-			if (!result) return { model, thinkingLevel };
-			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
-			return {
-				model: requestModel,
-				apiKey: result.auth.apiKey,
-				headers: withoutDeletedHeaders(result.auth.headers),
-				env: result.env,
-				thinkingLevel,
-			};
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			return { model, thinkingLevel };
-		}
-	}
-
-	/**
-	 * The model whose limits apply to `message`, or undefined when the message came from another
-	 * model. Under a virtual selection, that is the physical model that produced it.
-	 */
 	private _modelForMessage(message: AssistantMessage): Model<any> | undefined {
 		const model = this.model;
 		if (model && isVirtualModel(model)) return this._modelRuntime.getPhysicalModel(message.provider, message.model);
@@ -770,37 +740,485 @@ export class AgentSession {
 		return undefined;
 	}
 
-	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
-	private async _beforeToolCall(
-		{ toolCall, args }: BeforeToolCallContext,
-		parentToolCallId?: string,
-	): Promise<BeforeToolCallResult | undefined> {
-		const runner = this._extensionRunner;
-		if (!runner.hasHandlers("tool_call")) {
-			return undefined;
+	get modelRuntime(): ModelRuntime {
+		return this._modelRuntime;
+	}
+
+	private async _getRequiredRequestAuth(
+		model: Model<any>,
+		signal?: AbortSignal,
+	): Promise<{
+		model: Model<any>;
+		apiKey?: string;
+		headers?: Record<string, string>;
+		env?: Record<string, string>;
+	}> {
+		let result: AuthResult | undefined;
+		try {
+			result = await this._modelRuntime.getAuth(model, { signal });
+		} catch (error) {
+			const cause = error instanceof Error ? error.cause : undefined;
+			if (cause instanceof Error && cause.message === "authHeader requires a resolved API key") {
+				throw new Error(formatNoApiKeyFoundMessage(model.provider));
+			}
+			throw error;
+		}
+		if (result && (result.auth.apiKey || result.auth.headers)) {
+			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
+			return {
+				model: requestModel,
+				apiKey: result.auth.apiKey,
+				headers: withoutDeletedHeaders(result.auth.headers),
+				env: result.env,
+			};
+		}
+
+		const isOAuth = this._modelRuntime.isUsingOAuth(model.provider);
+		if (isOAuth) {
+			throw new Error(
+				`Authentication failed for "${model.provider}". ` +
+					`Credentials may have expired or network is unavailable. ` +
+					`Run '/login ${model.provider}' to re-authenticate.`,
+			);
+		}
+		throw new Error(formatNoApiKeyFoundMessage(model.provider));
+	}
+
+	private async _getSummarizationRequestAuth(
+		selectedModel: Model<any>,
+		signal?: AbortSignal,
+	): Promise<{
+		model: Model<any>;
+		apiKey?: string;
+		headers?: Record<string, string>;
+		env?: Record<string, string>;
+		thinkingLevel: ThinkingLevel;
+	}> {
+		// Route a virtual model first: summaries size their input and output from the model they get.
+		const { model, thinkingLevel } = isVirtualModel(selectedModel)
+			? await this._modelRuntime.resolveModel(selectedModel, convertToLlm(this.messages), {
+					reason: "direct",
+					thinkingLevel: this.thinkingLevel,
+					signal,
+				})
+			: { model: selectedModel, thinkingLevel: this.thinkingLevel };
+		if (this.agent.streamFunction === streamSimple) {
+			return { ...(await this._getRequiredRequestAuth(model, signal)), thinkingLevel };
+		}
+		if (runtimeStreamFunctions.get(this.agent.streamFunction) === this._modelRuntime) {
+			return { model, thinkingLevel };
 		}
 
 		try {
-			return await runner.emitToolCall({
-				type: "tool_call",
-				toolName: toolCall.name,
-				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
-				input: args as Record<string, unknown>,
-			});
-		} catch (err) {
-			if (err instanceof Error) {
-				throw err;
-			}
-			throw new Error(`Extension failed, blocking execution: ${String(err)}`);
+			const result = await this._modelRuntime.getAuth(model, { signal });
+			if (!result) return { model, thinkingLevel };
+			const requestModel = result.auth.baseUrl ? { ...model, baseUrl: result.auth.baseUrl } : model;
+			return {
+				model: requestModel,
+				apiKey: result.auth.apiKey,
+				headers: withoutDeletedHeaders(result.auth.headers),
+				env: result.env,
+				thinkingLevel,
+			};
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			return { model, thinkingLevel };
 		}
 	}
 
-	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
+	/**
+	 * The model whose limits apply to `message`, or undefined when the message came from another
+	 * model. Under a virtual selection, that is the physical model that produced it.
+	 */
+
+	/** A call's origin, fixed before any handler or policy sees it, and the agent that issued it. */
+	private _toolCallContext(
+		parentToolCallId: string | undefined,
+		callerToolName: string | undefined,
+		agentId: string | undefined,
+	): { source: ToolCallSource; agentId?: string; origin: ToolCallOrigin; parent?: ToolCallParent } {
+		const parent = parentToolCallId ? this._toolCallParent(parentToolCallId, callerToolName) : undefined;
+		if (!parent || !parentToolCallId) return { source: "model", origin: { source: "model" } };
+		const source = agentId ? "agent" : this._inheritedSource(parentToolCallId);
+		// The child that issued this call: its own, or the nearest child above it for a nested call.
+		const id = this._callAgentId(parentToolCallId) ?? agentId;
+		const originParent = { ...parent, toolCallId: parentToolCallId };
+		return {
+			source,
+			...(id ? { agentId: id } : {}),
+			origin: { source, parent: originParent },
+			parent,
+		};
+	}
+
+	/**
+	 * The one pre-execution path for model calls, `ctx.executeTool()` calls, and the tool calls of an
+	 * agent a tool starts: `pre_tool_execute` handlers, the policy, `tool_call` handlers, the human,
+	 * then `pre_tool_write` for a write. Each stage can only tighten the earlier ones.
+	 */
+	private async _beforeToolCall(
+		{ toolCall, args }: BeforeToolCallContext,
+		parentToolCallId?: string,
+		callerToolName?: string,
+		agentId?: string,
+	): Promise<BeforeToolCallResult | undefined> {
+		this._callToolNames.set(toolCall.id, toolCall.name);
+		const decision = await this._decideToolExecute(
+			toolCall.id,
+			toolCall.name,
+			args as Record<string, unknown>,
+			parentToolCallId,
+			callerToolName,
+			agentId,
+		);
+		if (decision.decision === "allow") return undefined;
+		return {
+			block: true,
+			reason: decision.reason,
+			...(decision.decision === "deny" && decision.terminate ? { terminate: true } : {}),
+		};
+	}
+
+	/** Whether tool calls execute one at a time, so a question asked for one cannot run beside another. */
+	private get _toolCallsSequential(): boolean {
+		return this.agent.toolExecution === "sequential";
+	}
+
+	/**
+	 * The call that issued a nested or agent call. `callerToolName` comes from the tool context;
+	 * `_callToolNames` names calls of hosts that do not use one.
+	 */
+	private _toolCallParent(parentToolCallId: string, callerToolName: string | undefined): ToolCallParent {
+		const toolName = callerToolName ?? this._callToolNames.get(parentToolCallId) ?? "unknown";
+		const entry = this._toolDefinitions.get(toolName);
+		return {
+			toolName,
+			tool: {
+				name: toolName,
+				...(entry?.definition.annotations ? { annotations: entry.definition.annotations } : {}),
+				...(entry?.definition.namespace ? { namespace: entry.definition.namespace } : {}),
+			},
+		};
+	}
+
+	/**
+	 * The agent id a call reports: its own child agent's, or the first child above it. Calls a child
+	 * makes through `ctx.executeTool()` belong to the same child agent.
+	 */
+	private _callAgentId(toolCallId: string): string | undefined {
+		const own = this._callSources.get(toolCallId)?.agentId;
+		if (own) return own;
+		let id: string | undefined = toolCallId;
+		while (id !== undefined) {
+			const entry = this._callSources.get(id);
+			if (entry?.agentId) return entry.agentId;
+			const slash = id.lastIndexOf("/");
+			id = slash > 0 ? id.slice(0, slash) : undefined;
+		}
+		return undefined;
+	}
+
+	/** The source a new call inherits from its parent call: `agent` inside a child agent, else `nested`. */
+	private _inheritedSource(parentToolCallId: string | undefined): ToolCallSource {
+		if (!parentToolCallId) return "model";
+		const parent = this._callSources.get(parentToolCallId);
+		return parent?.agentId ? "agent" : "nested";
+	}
+
+	/**
+	 * Route a tool-started agent's calls below the call that runs the tool, then put back the hooks
+	 * this wrap replaced. Hooks the agent already had run too: a child's own guard still applies.
+	 * A tool can run several children under one call; each gets its own `agentId`.
+	 */
+	private async _runWithParent<T>(
+		agent: Agent,
+		parentToolCallId: string,
+		callerToolName: string,
+		run: () => Promise<T>,
+		name?: string,
+	): Promise<T> {
+		const agentId = name ?? `agent-${++this._agentCounter}`;
+		this._nestedToolCalls ??= this._createNestedToolCallRunner();
+		const finishes = new Map<string, (isError: boolean, errorText: string, usage: Usage | undefined) => void>();
+		const previousBefore = agent.beforeToolCall;
+		const previousAfter = agent.afterToolCall;
+		const before = async (context: BeforeToolCallContext, signal?: AbortSignal) => {
+			const own = await previousBefore?.(context, signal);
+			if (own?.block) return own;
+			const decision = await this._beforeToolCall(context, parentToolCallId, callerToolName, agentId);
+			if (!decision && this._nestedToolCalls) {
+				finishes.set(
+					context.toolCall.id,
+					this._nestedToolCalls.recordAgentCall(parentToolCallId, agentId, context.toolCall),
+				);
+			}
+			return own ?? decision;
+		};
+		const after = async (context: AfterToolCallContext, signal?: AbortSignal) => {
+			const finish = finishes.get(context.toolCall.id);
+			finishes.delete(context.toolCall.id);
+			finish?.(context.isError, toolResultText(context.result), context.result.usage);
+			const ours = await this._afterToolCall(context, parentToolCallId, agentId);
+			if (!previousAfter) return ours;
+			// The child's own hook sees what ours returned, as it would without this wrap.
+			const overridden = ours ? { ...context, ...ours, result: { ...context.result, ...ours } } : context;
+			return (await previousAfter(overridden, signal)) ?? ours;
+		};
+		agent.beforeToolCall = before;
+		agent.afterToolCall = after;
+		try {
+			return await run();
+		} finally {
+			// Another child may wrap the same agent after this one; only undo our own wrap.
+			if (agent.beforeToolCall === before) agent.beforeToolCall = previousBefore;
+			if (agent.afterToolCall === after) agent.afterToolCall = previousAfter;
+		}
+	}
+
+	private _resolveToolPolicy(): ToolPolicy | undefined {
+		return typeof this._toolPolicy === "function" ? this._toolPolicy() : this._toolPolicy;
+	}
+
+	/** Declared capabilities for Pi's own tools. An extension tool declares none, so its calls are decided as unknown. */
+	private _toolCapabilities(toolName: string): readonly ToolCapability[] {
+		switch (toolName) {
+			case "read":
+			case "grep":
+			case "find":
+			case "ls":
+				return ["read"];
+			case "write":
+			case "edit":
+				return ["write"];
+			case "bash":
+			case "powershell":
+			case "codemode":
+				return ["execute"];
+			default:
+				return [];
+		}
+	}
+
+	/** The absolute path of a write tool's call, or undefined for a tool that writes none. */
+	private _writePath(toolName: string, input: Record<string, unknown>): string | undefined {
+		if (toolName !== "write" && toolName !== "edit") return undefined;
+		const path = input.path;
+		return typeof path === "string" ? resolveToCwd(path, this._cwd) : undefined;
+	}
+
+	/** The tool as a hook sees it: its name and registered introspection, with no author hints as policy inputs. */
+	private _hookTool(toolName: string, exposure: ToolExposure): PreToolExecuteEvent["tool"] {
+		const entry = this._toolDefinitions.get(toolName);
+		return {
+			name: toolName,
+			...(entry?.definition.annotations ? { annotations: entry.definition.annotations } : {}),
+			exposure,
+			...(entry?.definition.namespace ? { namespace: entry.definition.namespace } : {}),
+		};
+	}
+
+	private async _decideToolExecute(
+		toolCallId: string,
+		toolName: string,
+		input: Record<string, unknown>,
+		parentToolCallId: string | undefined,
+		callerToolName: string | undefined,
+		agentId: string | undefined,
+	): Promise<ToolPolicyDecision> {
+		// Registered before the policy runs: a child agent's calls are decided while this call's tool executes.
+		this._callSources.set(toolCallId, { source: this._inheritedSource(parentToolCallId), agentId: agentId ?? "" });
+		try {
+			return await this._hookToolExecute(toolCallId, toolName, input, parentToolCallId, callerToolName, agentId);
+		} finally {
+			// A tool-started agent can outlive its call; _runWithParent records its calls.
+			if (this._callSources.get(toolCallId)?.source === "model") {
+				this._callSources.delete(toolCallId);
+				this._callToolNames.delete(toolCallId);
+			}
+		}
+	}
+
+	private async _hookToolExecute(
+		toolCallId: string,
+		toolName: string,
+		input: Record<string, unknown>,
+		parentToolCallId: string | undefined,
+		callerToolName: string | undefined,
+		agentId: string | undefined,
+	): Promise<ToolPolicyDecision> {
+		const runner = this._extensionRunner;
+		const { source, origin } = this._toolCallContext(parentToolCallId, callerToolName, agentId);
+		const callId = this._callAgentId(toolCallId) ?? agentId;
+		const tool = this._hookTool(toolName, this._getToolExposure(toolName));
+		const capabilities = this._toolCapabilities(toolName);
+		const path = this._writePath(toolName, input);
+		const scope = {
+			toolName,
+			toolCallId,
+			...(parentToolCallId ? { parentToolCallId } : {}),
+			source,
+			...(callId ? { agentId: callId } : {}),
+			input,
+		};
+		const context = runner.createContext();
+		if (runner.hasHandlers("pre_tool_execute")) {
+			try {
+				await runner.emitPreToolExecute(
+					{
+						type: "pre_tool_execute",
+						...scope,
+						capabilities,
+						origin,
+						tool,
+						cwd: this._cwd,
+						context,
+					},
+					context,
+				);
+			} catch (error) {
+				return {
+					decision: "deny",
+					reason: `pre_tool_execute failed: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+		}
+
+		const policy = this._resolveToolPolicy();
+		let decision: ToolPolicyDecision = policy
+			? await policy.query({ toolName, source, capabilities, paths: path ? [path] : [] })
+			: { decision: "allow", reason: "No permission policy is configured" };
+
+		if (runner.hasHandlers("tool_call")) {
+			let hookDecision: ToolCallEventResult | undefined;
+			try {
+				hookDecision = await runner.emitToolCall({
+					type: "tool_call",
+					toolName,
+					toolCallId,
+					...(parentToolCallId ? { parentToolCallId } : {}),
+					input,
+				});
+			} catch (err) {
+				return {
+					decision: "deny",
+					reason: err instanceof Error ? err.message : `Extension failed, blocking execution: ${String(err)}`,
+				};
+			}
+			decision = strongDecision(decision, hookDecision);
+		}
+
+		if (decision.decision === "confirm") {
+			const policyDecision = decision;
+			decision = await this._confirmToolDecision(tool, input, decision.reason);
+			if (decision.decision === "allow") {
+				decision = { ...decision, ...(policyDecision.rule ? { rule: policyDecision.rule } : {}) };
+			}
+		}
+
+		if (decision.decision === "allow" && path && runner.hasHandlers("pre_tool_write")) {
+			try {
+				await runner.emitPreToolWrite(
+					{
+						type: "pre_tool_write",
+						toolName,
+						toolCallId,
+						...(parentToolCallId ? { parentToolCallId } : {}),
+						source,
+						...(callId ? { agentId: callId } : {}),
+						input,
+						path,
+						origin,
+						tool,
+						cwd: this._cwd,
+						context,
+					},
+					context,
+				);
+			} catch (error) {
+				return {
+					decision: "deny",
+					reason: `pre_tool_write failed: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+		}
+		this._recordToolDecision(toolCallId, toolName, scope, decision);
+		return decision;
+	}
+
+	/** Report a decision to session listeners before the call runs or its block is reported. */
+	private _recordToolDecision(
+		toolCallId: string,
+		toolName: string,
+		scope: { source: ToolCallSource; agentId?: string },
+		decision: ToolPolicyDecision,
+	): void {
+		this._emit({
+			type: "tool_policy_decision",
+			toolCallId,
+			toolName,
+			source: scope.source,
+			...(scope.agentId ? { agentId: scope.agentId } : {}),
+			decision: decision.decision,
+			reason: decision.reason,
+			...(decision.rule ? { rule: decision.rule } : {}),
+		});
+	}
+
+	/**
+	 * Ask the human to allow one call. Without a UI, or in `print` and `json` modes, a confirm is a
+	 * deny. A parallel batch pauses so no other call runs or waits for an answer beside this one.
+	 */
+	private async _confirmToolDecision(
+		tool: PreToolExecuteEvent["tool"],
+		input: Record<string, unknown>,
+		reason: string,
+	): Promise<ToolPolicyDecision> {
+		if (!this._extensionUIContext || this._extensionMode === "print" || this._extensionMode === "json") {
+			return {
+				decision: "deny",
+				reason: `${reason} (non-interactive run; denied by default)`,
+				rule: "non-interactive",
+			};
+		}
+		if (this._toolCallsSequential) return this._askToolDecision(tool.name, input, reason);
+		const generation = this._confirmGeneration;
+		this.agent.toolExecution = "sequential";
+		try {
+			return await this._askToolDecision(tool.name, input, reason);
+		} finally {
+			if (generation === this._confirmGeneration) this.agent.toolExecution = "parallel";
+			this._confirmGeneration++;
+		}
+	}
+
+	private async _askToolDecision(
+		toolName: string,
+		input: Record<string, unknown>,
+		reason: string,
+	): Promise<ToolPolicyDecision> {
+		const choice = await this._extensionUIContext?.select(
+			`${reason}\n\nTool: ${toolName}\n${JSON.stringify(input, null, 2)}`,
+			["Allow once", "Deny"],
+			{ blockedKind: "permission" },
+		);
+		if (choice === "Allow once") return { decision: "allow", reason: `${reason} (approved once)`, rule: "human" };
+		return { decision: "deny", reason: `${reason} (denied)`, rule: "human" };
+	}
+
+	/**
+	 * `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another
+	 * tool made; `agentId` names the child agent that made one.
+	 */
 	private async _afterToolCall(
 		{ toolCall, args, result, isError }: AfterToolCallContext,
 		parentToolCallId?: string,
+		agentId?: string,
 	): Promise<AfterToolCallResult | undefined> {
+		// A child agent may outlive its call; it keeps its trace entry until its run ends.
+		if (!parentToolCallId) {
+			this._callSources.delete(toolCall.id);
+			this._callToolNames.delete(toolCall.id);
+		}
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
@@ -808,6 +1226,7 @@ export class AgentSession {
 					toolName: toolCall.name,
 					toolCallId: toolCall.id,
 					...(parentToolCallId ? { parentToolCallId } : {}),
+					...(agentId ? { agentId } : {}),
 					input: args as Record<string, unknown>,
 					content: result.content,
 					details: result.details,
@@ -849,10 +1268,16 @@ export class AgentSession {
 		args: unknown,
 		options: ExecuteToolOptions,
 	): Promise<AgentToolCallOutcome> {
-		this._nestedToolCalls ??= new NestedToolCallRunner({
+		this._nestedToolCalls ??= this._createNestedToolCallRunner();
+		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+	}
+
+	/** The runner of `ctx.executeTool()` calls and child-agent calls; both share one parent's record. */
+	private _createNestedToolCallRunner(): NestedToolCallRunner {
+		return new NestedToolCallRunner({
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: (toolCall, parentId, signal, onUpdate) => {
+			runToolCall: (toolCall, parentId, callerToolName, signal, onUpdate) => {
 				const assistantMessage = this._findLastAssistantMessage();
 				if (!assistantMessage) {
 					return Promise.resolve({
@@ -865,7 +1290,7 @@ export class AgentSession {
 					tools: this._getCallableTools(),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
-					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
+					beforeToolCall: (context) => this._beforeToolCall(context, parentId, callerToolName),
 					afterToolCall: (context) => this._afterToolCall(context, parentId),
 					signal,
 					onUpdate,
@@ -876,7 +1301,6 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -3746,6 +4170,8 @@ export class AgentSession {
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				getCallableTools: () => this._getCallableTools(),
+				runWithToolParent: (callerId, callerToolName, agent, run, agentId) =>
+					this._runWithParent(agent, callerId, callerToolName, run, agentId),
 			},
 			{
 				registerProvider: (name, config) => {

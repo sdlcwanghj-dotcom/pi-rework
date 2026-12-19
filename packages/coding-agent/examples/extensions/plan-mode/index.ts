@@ -171,7 +171,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const command = event.input.command as string;
 		if (!isSafeCommand(command)) {
 			return {
-				block: true,
+				decision: "deny",
 				reason: `Plan mode: command blocked (not allowlisted). Use /plan to disable plan mode first.\nCommand: ${command}`,
 			};
 		}

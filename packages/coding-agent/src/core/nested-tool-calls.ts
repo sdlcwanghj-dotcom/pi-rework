@@ -53,12 +53,17 @@ export class NestedCallRecorder {
 	private usage: Usage | undefined;
 
 	/** Record a call as it starts. Returns undefined when the call is dropped. */
-	start(toolCall: AgentToolCall): NestedToolCallRecord | undefined {
+	start(toolCall: AgentToolCall, agentId?: string): NestedToolCallRecord | undefined {
 		if (this.calls.length >= NESTED_CALL_LIMITS.maxCalls) {
 			this.complete = false;
 			return undefined;
 		}
-		const record: NestedToolCallRecord = { id: toolCall.id, name: toolCall.name, status: "unfinished" };
+		const record: NestedToolCallRecord = {
+			id: toolCall.id,
+			name: toolCall.name,
+			...(agentId ? { agentId } : {}),
+			status: "unfinished",
+		};
 		const json = JSON.stringify(toolCall.arguments ?? {});
 		const bytes = encoder.encode(json).length;
 		if (
@@ -103,6 +108,10 @@ export class NestedCallRecorder {
 export interface NestedToolCallOptions {
 	/** Defaults to the calling tool's signal. */
 	signal?: AbortSignal;
+	/** The name of the tool whose call issued these calls, set by its tool context. */
+	callerToolName?: string;
+	/** The child agent that issued these calls, set by `ctx.runWithParent()`; also recorded on each call. */
+	agentId?: string;
 	/** Receives partial results of the nested tool, in addition to `tool_execution_update` events. */
 	onUpdate?: AgentToolUpdateCallback;
 }
@@ -137,6 +146,7 @@ export interface NestedToolCallHost {
 	runToolCall(
 		toolCall: AgentToolCall,
 		parentToolCallId: string,
+		callerToolName: string | undefined,
 		signal: AbortSignal | undefined,
 		onUpdate: (partialResult: AgentToolResult<unknown>) => Promise<void>,
 	): Promise<AgentToolCallOutcome>;
@@ -160,7 +170,7 @@ function textOf(result: AgentToolResult<unknown>): string {
 
 export class NestedToolCallRunner {
 	private readonly host: NestedToolCallHost;
-	/** Scopes by the id of the calling tool call. */
+	/** Scopes by the calling tool `callerId` and, for a child agent, its agent id. */
 	private readonly scopes = new Map<string, CallScope>();
 	/** Serializes nested calls that must not run concurrently. */
 	private queueTail: Promise<void> = Promise.resolve();
@@ -179,18 +189,23 @@ export class NestedToolCallRunner {
 		args: unknown,
 		options: NestedToolCallOptions = {},
 	): Promise<AgentToolCallOutcome> {
-		let scope = this.scopes.get(callerId);
+		const scopeKey = options.agentId ? `${callerId}\u0000${options.agentId}` : callerId;
+		let scope = this.scopes.get(scopeKey);
 		if (!scope) {
-			scope = { recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: false };
-			this.scopes.set(callerId, scope);
+			const parent = this.scopes.get(callerId);
+			scope = { recorder: parent?.recorder ?? new NestedCallRecorder(), nextId: 1, holdsQueue: false };
+			this.scopes.set(scopeKey, scope);
 		}
+		// Child agents share the parent's recorder but get an id segment of their own, so their
+		// interleaved calls never take the same id.
+		const segment = options.agentId === undefined ? "" : `/${options.agentId}`;
 		const toolCall: AgentToolCall = {
 			type: "toolCall",
-			id: `${callerId}/${scope.nextId++}`,
+			id: `${callerId}${segment}/${scope.nextId++}`,
 			name,
 			arguments: (args ?? {}) as AgentToolCall["arguments"],
 		};
-		const record = scope.recorder.start(toolCall);
+		const record = scope.recorder.start(toolCall, options.agentId);
 		await this.host.emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
@@ -218,17 +233,23 @@ export class NestedToolCallRunner {
 		});
 		let outcome: AgentToolCallOutcome;
 		try {
-			outcome = await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {
-				options.onUpdate?.(partialResult);
-				await this.host.emit({
-					type: "tool_execution_update",
-					toolCallId: toolCall.id,
-					toolName: name,
-					args: toolCall.arguments,
-					partialResult,
-					parentToolCallId: callerId,
-				});
-			});
+			outcome = await this.host.runToolCall(
+				toolCall,
+				callerId,
+				options.callerToolName,
+				options.signal,
+				async (partialResult) => {
+					options.onUpdate?.(partialResult);
+					await this.host.emit({
+						type: "tool_execution_update",
+						toolCallId: toolCall.id,
+						toolName: name,
+						args: toolCall.arguments,
+						partialResult,
+						parentToolCallId: callerId,
+					});
+				},
+			);
 		} finally {
 			this.scopes.delete(toolCall.id);
 			release?.();
@@ -255,6 +276,35 @@ export class NestedToolCallRunner {
 		this.scopes.delete(toolCallId);
 		if (!scope) return undefined;
 		return { calls: scope.recorder.snapshot(), usage: scope.recorder.totalUsage };
+	}
+
+	/**
+	 * Record a call of an agent a tool started, which runs through the agent's own hooks rather than
+	 * `execute()`. Its record joins the calling tool's `nestedCalls` under `agentId`.
+	 */
+	recordAgentCall(
+		parentToolCallId: string,
+		agentId: string,
+		toolCall: AgentToolCall,
+	): (isError: boolean, errorText: string, usage: Usage | undefined) => void {
+		let parent = this.scopes.get(parentToolCallId);
+		if (!parent) {
+			parent = { recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: true };
+			this.scopes.set(parentToolCallId, parent);
+		}
+		const scopeKey = `${parentToolCallId}\u0000${agentId}`;
+		let scope = this.scopes.get(scopeKey);
+		if (!scope) {
+			scope = { recorder: parent.recorder, nextId: 1, holdsQueue: false };
+			this.scopes.set(scopeKey, scope);
+		}
+		const record = scope.recorder.start(toolCall, agentId);
+		if (!record) return () => {};
+		const recorder = scope.recorder;
+		return (isError, errorText, usage) => {
+			recorder.finish(record, isError, errorText);
+			if (usage) recorder.addUsage(usage);
+		};
 	}
 
 	clear(): void {

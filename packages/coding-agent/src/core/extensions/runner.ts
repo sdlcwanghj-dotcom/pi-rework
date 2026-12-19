@@ -2,7 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { Agent, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import {
 	getCurrentSystemMessage,
 	type ImageContent,
@@ -66,6 +66,8 @@ import type {
 	MessageEndEvent,
 	MessageEndEventResult,
 	MessageRenderer,
+	PreToolExecuteEvent,
+	PreToolWriteEvent,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -184,6 +186,8 @@ interface BeforeAgentStartCombinedResult {
 type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
+	| PreToolExecuteEvent
+	| PreToolWriteEvent
 	| ProjectTrustEvent
 	| ToolResultEvent
 	| UserBashEvent
@@ -386,6 +390,7 @@ export class ExtensionRunner {
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
 	private executeToolFn: ExtensionContextActions["executeTool"];
 	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
+	private runWithToolParentFn: NonNullable<ExtensionContextActions["runWithToolParent"]> | undefined;
 	/** Registered MCP servers already reported as unhandled. */
 	private readonly reportedMcpServers = new Set<string>();
 	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -465,6 +470,7 @@ export class ExtensionRunner {
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
 		this.executeToolFn = contextActions.executeTool;
 		this.getCallableToolsFn = contextActions.getCallableTools ?? (() => []);
+		this.runWithToolParentFn = contextActions.runWithToolParent;
 
 		// Servers registered from now on reach the extension that connects them right away. Servers
 		// registered during loading are read on session_start.
@@ -978,10 +984,31 @@ export class ExtensionRunner {
 	 * Create the context for executing the tool call `toolCallId`: the extension context plus
 	 * `tools` and `executeTool()`. `signal` is the default signal of nested calls.
 	 */
-	createToolContext(toolCallId: string, signal: AbortSignal | undefined): ExtensionToolContext {
+	createToolContext(
+		toolCallId: string,
+		signal: AbortSignal | undefined,
+		callerToolName: string | undefined,
+	): ExtensionToolContext {
 		const runner = this;
+		const toolName = callerToolName ?? "";
+		let agentSeq = 0;
 		// createContext() returns a fresh object, so adding properties does not affect other contexts.
 		return Object.defineProperties(this.createContext() as ExtensionToolContext, {
+			toolName: { value: toolName },
+			toolCallId: { value: toolCallId },
+			sessionTools: {
+				get() {
+					runner.assertActive();
+					return runner.getCallableToolsFn();
+				},
+			},
+			runWithParent: {
+				value: async <T>(agent: Agent, run: () => Promise<T>, name?: string) => {
+					runner.assertActive();
+					if (!runner.runWithToolParentFn) return run();
+					return runner.runWithToolParentFn(toolCallId, toolName, agent, run, name ?? `agent-${++agentSeq}`);
+				},
+			},
 			tools: {
 				get() {
 					runner.assertActive();
@@ -1001,7 +1028,11 @@ export class ExtensionRunner {
 							isError: true,
 						};
 					}
-					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
+					return runner.executeToolFn(toolCallId, name, args, {
+						...options,
+						callerToolName: toolName,
+						signal: options.signal ?? signal,
+					});
 				},
 			},
 		});
@@ -1259,6 +1290,48 @@ export class ExtensionRunner {
 		};
 	}
 
+	/** Run `pre_tool_execute` handlers. A throwing handler blocks the call with its error. */
+	async emitPreToolExecute(event: PreToolExecuteEvent, ctx: ExtensionContext): Promise<void> {
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "pre_tool_execute")) {
+			for (const handler of handlers) {
+				try {
+					await handler(event, ctx);
+				} catch (error) {
+					this.emitError({
+						extensionPath: ext.path,
+						event: "pre_tool_execute",
+						error: error instanceof Error ? error.message : String(error),
+						stack: error instanceof Error ? error.stack : undefined,
+					});
+					throw error;
+				}
+			}
+		}
+	}
+
+	/** Run `pre_tool_write` handlers before a write tool executes. A throwing handler blocks the call. */
+	async emitPreToolWrite(event: PreToolWriteEvent, ctx: ExtensionContext): Promise<void> {
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "pre_tool_write")) {
+			for (const handler of handlers) {
+				try {
+					await handler(event, ctx);
+				} catch (error) {
+					this.emitError({
+						extensionPath: ext.path,
+						event: "pre_tool_write",
+						error: error instanceof Error ? error.message : String(error),
+						stack: error instanceof Error ? error.stack : undefined,
+					});
+					throw error;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Run `tool_call` handlers. The first `deny` ends the call. A `confirm` from one handler still lets
+	 * later handlers deny it.
+	 */
 	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext();
 		let result: ToolCallEventResult | undefined;
@@ -1269,7 +1342,7 @@ export class ExtensionRunner {
 
 				if (handlerResult) {
 					result = handlerResult as ToolCallEventResult;
-					if (result.block) {
+					if (result.decision === "deny") {
 						return result;
 					}
 				}

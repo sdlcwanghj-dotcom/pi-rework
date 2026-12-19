@@ -113,6 +113,8 @@ export interface BeforeToolCallContext {
 	args: unknown;
 	/** Current agent context at the time the tool call is prepared. */
 	context: AgentContext;
+	/** The tool call that issued this one, for a call a tool made through `runToolCall()`. */
+	parentToolCallId?: string;
 }
 
 /** Context passed to `afterToolCall`. */

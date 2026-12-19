@@ -22,7 +22,7 @@ export default function (pi: ExtensionAPI) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(`Blocked write to protected path: ${path}`, "warning");
 			}
-			return { block: true, reason: `Path "${path}" is protected` };
+			return { decision: "deny", reason: `Path "${path}" is protected` };
 		}
 
 		return undefined;

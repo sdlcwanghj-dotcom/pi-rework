@@ -28,7 +28,7 @@ describe("#5998 blocked tool termination", () => {
 			extensionFactories: [
 				(pi) => {
 					pi.on("tool_call", async () => ({
-						block: true,
+						decision: "deny",
 						reason: "Blocked by terminating policy",
 						terminate: true,
 					}));

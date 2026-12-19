@@ -82,7 +82,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (isToolCallEventType("bash", event) && event.input.command.includes("rm -rf")) {
       const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?");
-      if (!ok) return { block: true, reason: "Blocked by user" };
+      if (!ok) return { decision: "deny", reason: "Blocked by user" };
     }
   });
 
@@ -361,10 +361,13 @@ The model request runs these hooks in order:
 A tool call that executes runs these hooks in order:
 
 1. `tool_execution_start`
-2. `tool_call` (can block or mutate input)
-3. `tool_execution_update` while the tool executes
-4. `tool_result` (can modify the result)
-5. `tool_execution_end`
+2. `pre_tool_execute` (observes the call before any decision)
+3. The session's tool policy (`toolPolicy` in `AgentSessionConfig`)
+4. `tool_call` (can block or mutate input)
+5. `pre_tool_write` for an allowed `write` or `edit`, before the file changes
+6. `tool_execution_update` while the tool executes
+7. `tool_result` (can modify the result)
+8. `tool_execution_end`
 
 Calls that do not execute end early. An unknown tool or invalid arguments skip `tool_call`; a blocked or aborted call skips execution and `tool_result`. Each of these still gets `tool_execution_end` with an error result, so use `tool_execution_end` to observe every finalized call.
 
@@ -984,8 +987,10 @@ Behavior guarantees:
 - Mutations to `event.input` affect the actual tool execution
 - Later `tool_call` handlers see mutations made by earlier handlers
 - No re-validation is performed after your mutation
-- Return values from `tool_call` control blocking via `{ block: true, reason?: string, terminate?: boolean }`
-- `terminate` only applies to a blocked call; the agent stops early only when every finalized result in the batch is terminating
+- Return values from `tool_call` are decisions: `{ decision: "allow" | "confirm" | "deny", reason?: string }`
+- A handler can only tighten the policy decision: `deny` wins over `confirm`, and `confirm` over `allow`
+- `{ decision: "deny", reason, terminate: true }` asks the agent to stop after the current batch; it stops early only when every finalized result in the batch is terminating
+- The session reports each decision and its rule as `tool_policy_decision` to session listeners
 
 ```typescript
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
@@ -1001,7 +1006,7 @@ pi.on("tool_call", async (event, ctx) => {
     event.input.command = `source ~/.profile\n${event.input.command}`;
 
     if (event.input.command.includes("rm -rf")) {
-      return { block: true, reason: "Dangerous command", terminate: true };
+      return { decision: "deny", reason: "Dangerous command", terminate: true };
     }
   }
 
@@ -1011,6 +1016,18 @@ pi.on("tool_call", async (event, ctx) => {
   }
 });
 ```
+
+#### pre_tool_execute
+
+Fired for every tool call after `tool_execution_start` and before the session's policy. **Cannot block or change the call;** throw to deny it. Use it to observe calls, or to record something the policy needs.
+
+`event` carries `toolName`, `toolCallId`, `input`, the declared `capabilities` (`read`, `write`, `execute`, `network`; empty for a tool Pi does not know), the `origin` (with the parent call's `toolName` and `toolCallId` for nested and agent calls), the session `cwd`, the tool's `annotations`, `exposure` and `namespace`, and `context`.
+
+`source` is `"model"`, `"nested"` for `ctx.executeTool()`, or `"agent"` for a child agent a tool started; `parentToolCallId` and `agentId` identify the calling tool and the child agent.
+
+#### pre_tool_write
+
+Fired after a `write` or `edit` call is allowed and before the tool runs. **Cannot block or change the call;** throw to cancel the write, for example when the files cannot be recovered. `event.path` is absolute. It does not fire for files written by `bash` or other tools.
 
 #### Typing custom tool input
 
@@ -2809,7 +2826,7 @@ pi.on("tool_call", async (event, ctx) => {
     hints?.destructiveHint === true ||
     (!hints?.readOnlyHint && ((hints?.destructiveHint ?? true) || (hints?.openWorldHint ?? true)));
   if (needsApproval && !(await ctx.ui.confirm("Allow tool call?", event.toolName))) {
-    return { block: true, reason: `${event.toolName} was not approved` };
+    return { decision: "deny", reason: `${event.toolName} was not approved` };
   }
 });
 ```
@@ -2821,6 +2838,8 @@ A tool that reaches other tools declares which ones a call may reach with `reach
 ### Calling Other Tools
 
 A tool can run other tools with `ctx.executeTool(name, args, { signal, onUpdate })`. `ctx.tools` lists the tools it can call. The call never rejects for tool failures: unknown tools, validation errors, blocked calls, and thrown errors come back as results with `isError: true`.
+
+A tool that starts a child `Agent` wraps that run in `ctx.runWithParent(agent, run, name?)`. The child's calls are then decided and hooked like nested calls (`source: "agent"`, with its `agentId`), below the calling tool's own call. `ctx.sessionTools` gives the child its tools. A tool may run several children under one call; their calls share the parent's `nestedCalls` record and are told apart by `agentId`.
 
 Nested calls go through argument validation and the `tool_call` and `tool_result` handlers like model-issued calls, and emit `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`. All of these events carry `parentToolCallId`, and their `toolCallId` is assigned by Pi as `<parent id>/<n>`. These IDs do not appear as tool calls or tool results in the transcript.
 
