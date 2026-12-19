@@ -927,7 +927,8 @@ export class AgentSession {
 	/**
 	 * The one pre-execution path for model calls, `ctx.executeTool()` calls, and the tool calls of an
 	 * agent a tool starts: `pre_tool_execute` handlers, the policy, `tool_call` handlers, the human,
-	 * then `pre_tool_write` for a write. Each stage can only tighten the earlier ones.
+	 * then `pre_tool_write` for a named write or `pre_tool_may_write` for a shell that may write.
+	 * Each stage can only tighten the earlier ones.
 	 */
 	private async _beforeToolCall(
 		{ toolCall, args }: BeforeToolCallContext,
@@ -1127,6 +1128,12 @@ export class AgentSession {
 		return typeof path === "string" ? resolveToCwd(path, this._cwd) : undefined;
 	}
 
+	/** Whether an allowed shell call can change files. A read-only policy rule means no snapshot is needed. */
+	private _shellCallMayWrite(toolName: string, decision: ToolPolicyDecision): boolean {
+		if (toolName !== "bash" && toolName !== "powershell") return false;
+		return decision.decision === "allow" && decision.rule !== "workspace.read";
+	}
+
 	/** The absolute paths a file tool's call names, for the policy's workspace check. */
 	private _readPaths(toolName: string, input: Record<string, unknown>): string[] {
 		if (toolName === "read") {
@@ -1301,6 +1308,30 @@ export class AgentSession {
 				return {
 					decision: "deny",
 					reason: `pre_tool_write failed: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+		}
+		if (
+			decision.decision === "allow" &&
+			this._shellCallMayWrite(toolName, decision) &&
+			runner.hasHandlers("pre_tool_may_write")
+		) {
+			try {
+				await runner.emitPreToolMayWrite(
+					{
+						type: "pre_tool_may_write",
+						...scope,
+						origin,
+						tool,
+						cwd: this._cwd,
+						context,
+					},
+					context,
+				);
+			} catch (error) {
+				return {
+					decision: "deny",
+					reason: `pre_tool_may_write failed: ${error instanceof Error ? error.message : String(error)}`,
 				};
 			}
 		}
@@ -5226,17 +5257,16 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
-			await this._gitRewind.afterTreeNavigation(
-				this._createGitRewindHost(),
-				rewind.plan,
-				this.sessionManager.getLeafId(),
-			);
+			const navigationLeafId = this.sessionManager.getLeafId();
+			await this._gitRewind.afterTreeNavigation(this._createGitRewindHost(), rewind.plan, navigationLeafId);
+			// Files have moved to the selected branch: persist any newly stale facts before listeners run.
+			this._memoryPromptSections(true);
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.
 			this._branchSummaryAbortController = undefined;
 			await this._extensionRunner.emit({
 				type: "session_tree",
-				newLeafId: this.sessionManager.getLeafId(),
+				newLeafId: navigationLeafId,
 				oldLeafId,
 				summaryEntry,
 				fromExtension: summaryText ? fromExtension : undefined,

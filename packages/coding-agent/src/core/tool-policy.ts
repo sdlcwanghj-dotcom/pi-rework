@@ -384,6 +384,12 @@ function decideRedirections(parsed: ParsedShell, cwd: string, reasonSuffix: stri
 			);
 		}
 	}
+	for (const file of parsed.outputFiles) {
+		const absolute = canonicalForPolicy(file, cwd);
+		if (!isCredentialPath(absolute) && !outsideWorkspace(absolute, cwd)) {
+			decisions.push(allow("workspace.write", `the command writes ${absolute}${reasonSuffix}`, { path: absolute }));
+		}
+	}
 	return decisions;
 }
 

@@ -67,6 +67,7 @@ import type {
 	MessageEndEventResult,
 	MessageRenderer,
 	PreToolExecuteEvent,
+	PreToolMayWriteEvent,
 	PreToolWriteEvent,
 	ProjectTrustContext,
 	ProjectTrustEvent,
@@ -187,6 +188,7 @@ type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
 	| PreToolExecuteEvent
+	| PreToolMayWriteEvent
 	| PreToolWriteEvent
 	| ProjectTrustEvent
 	| ToolResultEvent
@@ -1319,6 +1321,25 @@ export class ExtensionRunner {
 					this.emitError({
 						extensionPath: ext.path,
 						event: "pre_tool_write",
+						error: error instanceof Error ? error.message : String(error),
+						stack: error instanceof Error ? error.stack : undefined,
+					});
+					throw error;
+				}
+			}
+		}
+	}
+
+	/** Run `pre_tool_may_write` handlers before an allowed shell call that may change files. */
+	async emitPreToolMayWrite(event: PreToolMayWriteEvent, ctx: ExtensionContext): Promise<void> {
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "pre_tool_may_write")) {
+			for (const handler of handlers) {
+				try {
+					await handler(event, ctx);
+				} catch (error) {
+					this.emitError({
+						extensionPath: ext.path,
+						event: "pre_tool_may_write",
 						error: error instanceof Error ? error.message : String(error),
 						stack: error instanceof Error ? error.stack : undefined,
 					});

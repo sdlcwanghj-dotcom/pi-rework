@@ -1,12 +1,35 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+	appendGitCheckpointEntry,
+	GitFileRewind,
+	type GitRewindHost,
+	TREE_RESTORE_CHOICE,
+} from "../../src/core/git-rewind.ts";
 import { readRecordedFileEffects, readTaskMemory, TASK_MEMORY_ENTRY_TYPE } from "../../src/core/memory/task-memory.ts";
 import { createDefaultToolPolicy } from "../../src/core/tool-policy.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { createMemoryExtension } from "../../src/extensions/memory/index.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { assistantMsg, userMsg } from "../utilities.ts";
+import { createHarness, createTestUiContext, type Harness } from "./harness.ts";
+
+function git(cwd: string, args: string[]): string {
+	const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...process.env } });
+	if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
+	return result.stdout;
+}
+
+function initRepo(cwd: string): void {
+	git(cwd, ["init", "-b", "main"]);
+	git(cwd, ["config", "user.name", "Pi Test"]);
+	git(cwd, ["config", "user.email", "pi-test@example.com"]);
+	writeFileSync(join(cwd, "README.md"), "initial\n");
+	git(cwd, ["add", "README.md"]);
+	git(cwd, ["commit", "-m", "initial"]);
+}
 
 describe("task memory integration", () => {
 	const harnesses: Harness[] = [];
@@ -276,6 +299,79 @@ describe("task memory integration", () => {
 			source: "nested",
 			read: [],
 			modified: [written],
+		});
+	});
+
+	it("marks stale facts before session_tree listeners after a file restore", async () => {
+		let statusAtEvent: string | undefined;
+		const harness = await createHarness({
+			initialActiveToolNames: ["task_memory", "read", "write", "edit", "bash"],
+			extensionFactories: [
+				createMemoryExtension(),
+				(pi) => {
+					pi.on("session_tree", (_event, ctx) => {
+						statusAtEvent = readTaskMemory(ctx.sessionManager.getBranch()).facts[0]?.status;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		initRepo(harness.tempDir);
+		const source = join(harness.tempDir, "tree.ts");
+		writeFileSync(source, "one\n");
+		git(harness.tempDir, ["add", "tree.ts"]);
+		git(harness.tempDir, ["commit", "-m", "source"]);
+
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("task_memory", {
+						addFacts: [
+							{ id: "f1", statement: "tree.ts contains one", sources: ["tree.ts"], verifiedBy: "read it" },
+						],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded"),
+		]);
+		await harness.session.prompt("Record the fact");
+		expect(readTaskMemory(harness.sessionManager.getBranch()).facts[0].status).toBe("verified");
+
+		const manager = harness.sessionManager;
+		const branchA = manager.getLeafId();
+		if (branchA === null) throw new Error("expected the first branch to have a leaf");
+		const host: GitRewindHost = {
+			manager,
+			hasUI: false,
+			ui: { notify: () => {}, select: async () => undefined },
+			appendCheckpoint: (record) => {
+				appendGitCheckpointEntry(manager, record);
+			},
+		};
+		const rewind = new GitFileRewind(harness.tempDir);
+		await rewind.recordTurnBoundary(host);
+
+		manager.appendMessage(userMsg("second branch"));
+		const second = manager.appendMessage(assistantMsg("second answer"));
+		writeFileSync(source, "two\n");
+		await rewind.recordTurnBoundary(host);
+
+		manager.branch(branchA);
+		writeFileSync(source, "one\n");
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({ select: async () => TREE_RESTORE_CHOICE }),
+		});
+
+		await harness.session.navigateTree(second, { summarize: false });
+
+		expect(readFileSync(source, "utf8")).toBe("two\n");
+		expect(statusAtEvent).toBe("stale");
+		expect(readTaskMemory(manager.getBranch()).facts[0]).toMatchObject({
+			status: "stale",
+			staleReason: "source changed since verification: tree.ts",
 		});
 	});
 });

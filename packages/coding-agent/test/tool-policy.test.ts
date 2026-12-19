@@ -183,6 +183,12 @@ describe("default tool policy", () => {
 		expect(targetOf(second)).toEqual({ path: "/home/dev/secrets/b" });
 	});
 
+	it("classifies a workspace redirection as a write", () => {
+		const decision = decide(query("bash", { command: "echo hello > notes.txt" }));
+		expect(decision).toMatchObject({ decision: "allow", rule: "workspace.write" });
+		expect(targetOf(decision)).toEqual({ path: "/home/dev/project/notes.txt" });
+	});
+
 	it("asks before hidden commands in substitutions and redirections", () => {
 		expect(decide(query("bash", { command: "echo $(rm -rf /tmp/x)" }))).toMatchObject({
 			decision: "confirm",

@@ -365,9 +365,10 @@ A tool call that executes runs these hooks in order:
 3. The session's tool policy (`toolPolicy` in `AgentSessionConfig`)
 4. `tool_call` (can block or mutate input)
 5. `pre_tool_write` for an allowed `write` or `edit`, before the file changes
-6. `tool_execution_update` while the tool executes
-7. `tool_result` (can modify the result)
-8. `tool_execution_end`
+6. `pre_tool_may_write` for an allowed `bash` or `powershell` call that may change files
+7. `tool_execution_update` while the tool executes
+8. `tool_result` (can modify the result)
+9. `tool_execution_end`
 
 Calls that do not execute end early. An unknown tool or invalid arguments skip `tool_call`; a blocked or aborted call skips execution and `tool_result`. Each of these still gets `tool_execution_end` with an error result, so use `tool_execution_end` to observe every finalized call.
 
@@ -1028,6 +1029,10 @@ Fired for every tool call after `tool_execution_start` and before the session's 
 #### pre_tool_write
 
 Fired after a `write` or `edit` call is allowed and before the tool runs. **Cannot block or change the call;** throw to cancel the write, for example when the files cannot be recovered. `event.path` is absolute. It does not fire for files written by `bash` or other tools.
+
+#### pre_tool_may_write
+
+Fired after an allowed `bash` or `powershell` call that the policy does not classify as read-only, and before the shell runs. **Cannot block or change the call;** throw to cancel it. The event carries the same identity and origin fields as `pre_tool_write` but no path, because a shell command's writes are not known before execution. Use it to snapshot the workspace when one checkpoint per shell call is needed. Read-only shell calls do not fire it.
 
 #### Typing custom tool input
 

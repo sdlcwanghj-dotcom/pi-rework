@@ -16,6 +16,7 @@ import type {
 	ExtensionUIContext,
 	InputEvent,
 	InputEventResult,
+	PreToolMayWriteEvent,
 	PreToolWriteEvent,
 } from "./extensions/types.ts";
 import {
@@ -283,6 +284,21 @@ export class GitFileRewind {
 		}
 	}
 
+	/**
+	 * Checkpoint before an allowed shell call that may change files. The policy cannot name the files
+	 * the shell will write, so the checkpoint covers the whole session scope.
+	 */
+	async recordShellWrite(host: GitRewindHost): Promise<void> {
+		const repo = await this.getRepository();
+		if (!repo) return;
+		try {
+			const snapshot = await this.store.snapshot(repo);
+			await this.recordCheckpointForCurrentPosition(host, repo, snapshot.tree);
+		} catch (error) {
+			this.reportError(host, "shell checkpoint", error);
+		}
+	}
+
 	/** Record a turn-boundary checkpoint of the current workspace on the current position. */
 	async recordTurnBoundary(host: GitRewindHost): Promise<void> {
 		const repo = await this.getRepository();
@@ -433,6 +449,9 @@ export function createGitRewindExtension(
 	};
 	addHandler<PreToolWriteEvent, void>(extension, "pre_tool_write", (event, ctx) =>
 		rewind.recordToolWrite(hostFromContext(ctx, appendCheckpoint), event.path),
+	);
+	addHandler<PreToolMayWriteEvent, void>(extension, "pre_tool_may_write", (_event, ctx) =>
+		rewind.recordShellWrite(hostFromContext(ctx, appendCheckpoint)),
 	);
 	addHandler<InputEvent, InputEventResult | undefined>(extension, "input", async (event, ctx) => {
 		if (event.streamingBehavior === undefined) {

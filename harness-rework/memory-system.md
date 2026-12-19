@@ -27,7 +27,7 @@ pi 没有长期记忆库，也不自动从历史中提炼知识。它的记忆�
 - **常驻指令可控**：上下文指令按 `ceil(文本字符数 / 4)` 估算 token，包含 `<project_context>` 和每个 `<project_instructions path="...">` 标签；默认预算 6000，可由 `contextInstructionsBudget` 调整。超预算时 `/context` 的 `[Context instructions]` 告警，并列出自身估算超过预算 80% 的单文件。全局和项目指令的相反极性冲突也会告警。领域规则应移到 skill。
 - **压缩可观察**：`/context` 显示当前分支最新及上一次压缩的原因、来源、时间、替换 token、耗时、计费 token、成本和摘要；可再次执行 `/compact` 并比较。`buildCompactionReport()` 提供同一份历史数据。压缩的 usage 和 `elapsedMs` 写入 `CompactionEntry` 并进入统计。
 - **任务事实**：`task_memory` 显式写入目标、约束、验收、进度、阻塞、未解决问题和事实。快照按当前分支存为 `pi.memory.task` custom entry，不参与压缩摘要，新增 `task_state` / `task_facts` 固定区块。
-- **失效规则**：工具调用结束后按 `pi.memory.file-effects` 更新事实；无法确定文件效果时记录 unknown 并把 verified 事实标为 stale；每次组装系统提示前重新检查来源指纹并持久化 stale；`task_memory` 写入后立即重新检查。只有 `verified` 事实会转 stale。
+- **失效规则**：工具调用结束后按 `pi.memory.file-effects` 更新事实；无法确定文件效果时记录 unknown 并把 verified 事实标为 stale；每次组装系统提示前重新检查来源指纹并持久化 stale；`task_memory` 写入后立即重新检查；`/tree` 恢复文件后、发出 `session_tree` 前立即复查并持久化 stale。只有 `verified` 事实会转 stale。
 - **文件追踪**：`pi.memory.file-effects` 记录每次工具调用的读写路径和来源，覆盖 bash 常见写操作、声明了 `fileEffects` 的 MCP/扩展工具、嵌套 `ctx.executeTool()` 和子 agent。无法确定的调用写 `<unknown-files>`，不假设没有修改。压缩、分支摘要和报告读取这些记录。
 - **跨会话记忆**：只支持可编辑的 `.pi/memory.md` 项目说明和 `.pi/memory-suggestions.jsonl` 候选建议。二者仅在项目受信任时加载；建议必须有 `source`、`YYYY-MM-DD` 日期，渲染始终带 `[re-verify]`。
 - **兼容读取**：没有 `version` 的旧 `pi.memory.task` 条目按 v1 读取；无法识别的 custom type 不影响会话加载。

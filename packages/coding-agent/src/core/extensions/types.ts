@@ -1491,10 +1491,23 @@ export interface PreToolWriteEvent extends ToolCallIdentity, ToolCallScope {
 	context: ExtensionContext;
 }
 
+/**
+ * An allowed shell call that may change the workspace. The policy cannot name the files a shell
+ * command will write, so a handler snapshots the workspace instead of a single path.
+ */
+export interface PreToolMayWriteEvent extends ToolCallIdentity, ToolCallScope {
+	type: "pre_tool_may_write";
+	origin: ToolCallOrigin;
+	cwd: string;
+	tool: Pick<ToolDefinition, "name" | "annotations" | "exposure" | "namespace">;
+	context: ExtensionContext;
+}
+
 /** Runs a hook for tool execution and writes. */
 export interface ToolLifecycleHooks {
 	preToolExecute?(event: PreToolExecuteEvent): void | Promise<void>;
 	preToolWrite?(event: PreToolWriteEvent): void | Promise<void>;
+	preToolMayWrite?(event: PreToolMayWriteEvent): void | Promise<void>;
 }
 
 interface ToolResultEventBase {
@@ -1671,6 +1684,7 @@ export type ExtensionEvent =
 	| ToolCallEvent
 	| PreToolExecuteEvent
 	| PreToolWriteEvent
+	| PreToolMayWriteEvent
 	| ToolResultEvent;
 
 // ============================================================================
@@ -1924,6 +1938,8 @@ export interface ExtensionAPI {
 	on(event: "pre_tool_execute", handler: ExtensionHandler<PreToolExecuteEvent>): () => void;
 	/** Run after a write call is allowed and before the tool executes. */
 	on(event: "pre_tool_write", handler: ExtensionHandler<PreToolWriteEvent>): () => void;
+	/** Run after an allowed shell call that may change files, before it executes. */
+	on(event: "pre_tool_may_write", handler: ExtensionHandler<PreToolMayWriteEvent>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): () => void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): () => void;

@@ -422,6 +422,60 @@ describe("GitFileRewind", () => {
 		expect(repoState(harness.tempDir)).toEqual(before);
 	});
 
+	it("checkpoints before an allowed shell command that may write", async () => {
+		const harness = await createHarness({ useDefaultToolPolicy: true, initialActiveToolNames: ["bash"] });
+		harnesses.push(harness);
+		git(harness.tempDir, ["init", "-b", "main"]);
+		git(harness.tempDir, ["config", "user.name", "Pi Test"]);
+		git(harness.tempDir, ["config", "user.email", "pi-test@example.com"]);
+		writeFileSync(join(harness.tempDir, "README.md"), "initial\n");
+		git(harness.tempDir, ["add", "README.md"]);
+		git(harness.tempDir, ["commit", "-m", "initial"]);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo from shell > shell.txt" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("write through the shell");
+
+		expect(readFileSync(join(harness.tempDir, "shell.txt"), "utf8")).toBe("from shell\n");
+		const records = readGitCheckpointEntries(harness.sessionManager.getEntries());
+		const trees = records.map((item) => git(harness.tempDir, ["ls-tree", "-r", "--name-only", item.record.tree]));
+		expect(trees.some((tree) => !tree.includes("shell.txt"))).toBe(true);
+	});
+
+	it("fires the may-write hook only for shell calls that can change files", async () => {
+		let mayWrite = 0;
+		const harness = await createHarness({
+			useDefaultToolPolicy: true,
+			initialActiveToolNames: ["bash"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("pre_tool_may_write", () => {
+						mayWrite++;
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo hello" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("listed"),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo changed > shell.txt" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("written"),
+		]);
+
+		await harness.session.prompt("read only");
+		expect(mayWrite).toBe(0);
+		await harness.session.prompt("write a file");
+		expect(mayWrite).toBe(1);
+		expect(readFileSync(join(harness.tempDir, "shell.txt"), "utf8")).toBe("changed\n");
+	});
+
 	it("restores files through AgentSession tree navigation and degrades outside git", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

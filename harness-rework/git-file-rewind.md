@@ -68,7 +68,7 @@ checkpoint 以会话启动时的 `cwd` 为范围：解析到包含它的 git wor
 
 恢复可以改写或删除目标 checkpoint 中存在的已捕获文件；确认框会列出将覆盖的路径，用户未提交的 staged/unstaged 修改不会单独保存。index 保持不变，所以 staged 内容与恢复后的 worktree 可能不一致。ignored 文件、排除路径和 scope 外文件不删除。
 
-恢复不使用 `git checkout`、`git restore`、`git reset` 或 `git clean`，因此不会触发安全审批对破坏性 git 命令的确认；它使用自己的 `/tree` 确认框。反过来，bash 里的破坏性 git 命令仍由安全审批拦截，允许执行后也不会触发 `pre_tool_write`（见限制）。
+恢复不使用 `git checkout`、`git restore`、`git reset` 或 `git clean`，因此不会触发安全审批对破坏性 git 命令的确认；它使用自己的 `/tree` 确认框。反过来，bash 里的破坏性 git 命令仍由安全审批拦截，允许执行后也不会触发 `pre_tool_write`，而是由 `pre_tool_may_write` 生成 shell 检查点。
 
 ## 限制
 
@@ -77,7 +77,7 @@ checkpoint 以会话启动时的 `cwd` 为范围：解析到包含它的 git wor
 - **LFS 与 filter**：临时 index 走 git 的 filter/index 规则；LFS 受管文件可能以过滤后的 blob 进入对象库，恢复不保证重新 smudge 出原始大文件。需要 LFS 保真时应单独设计。
 - **脏工作区**：恢复会覆盖或删除用户未提交的已捕获修改，但会先展示 diff 和未归属修改；确认期间工作区再次变化则拒绝恢复。index 不动。
 - **非 git / 跨 worktree / 子目录**：非 git 明确降级为只导航；跨 worktree 不共享 checkpoint；子目录会话只恢复自己的子树，仓库其它路径不动。
-- **shell 写入**：`pre_tool_write` 只覆盖命名了 `path` 的 `write`/`edit`（包括嵌套和子 agent 调用）。bash/powershell 的 shell 写入，即使运行在沙箱中，也不会产生每次写入的 checkpoint；只能依赖 turn 边界的 checkpoint，且未结算 turn 内的路径归属可能被当成“无法归属的修改”。
+- **shell 写入**：`pre_tool_write` 覆盖命名了 `path` 的 `write`/`edit`；`pre_tool_may_write` 覆盖策略判定可能写文件的 `bash`/`powershell` 调用。后者在命令执行前对整个会话范围做 checkpoint，因为执行前无法可靠解析出全部写入路径。代价是每次非只读 shell 调用都要哈希一次工作区；只读命令不触发。shell 写入的路径归属仍然未知，恢复前会把相关改动提示为可能无法归属，而不静默当成会话写入。
 - **子 agent worktree**：通过父会话 `runWithParent` 的调用会走父会话的 `pre_tool_write` 和父 worktree 的 relative path；独立 AgentSession/worktree 的子 agent 由它自己的会话记录 checkpoint，父会话不会看到跨 worktree 的写入。
 
 ## 扩展与复用
