@@ -56,7 +56,7 @@ pi 目前没有 subagent 概念。`ctx.executeTool()` 让一个工具调用另�
 
 只读版本已实现，入口为 `createDelegateExtension()` 注册的 `task` 工具。默认不激活；通过 `--tools task`、`defaultTools` 中的 `task`，或 `setActiveTools()` 启用。
 
-- 每个子任务使用独立的 `Agent` 上下文，不创建子 `SessionManager`，因而不写独立 JSONL。trace 使用父会话 id；结果在父工具结果的 `details.tasks`，子调用在 `nestedCalls`，用量作为 `subagent` 条目写入父会话。
+- 每个子任务使用独立的 `Agent` 上下文，不创建子 `SessionManager`，因而不写独立 JSONL。trace 使用父会话 id；结果在父工具结果的 `details.tasks`，子调用在 `nestedCalls`，用量作为 `subagent` 条目写入父会话。该条目的字段为 `kind`、`provider`、`model`、`usage`、`note`；任务关联信息写在 `note` 的 `trace <session id> task <index> <status>` 中，task index 对应 `details.tasks[].index`。
 - 子工具严格限制为 `read`、`grep`、`find`、`ls`。显式路径和搜索根都受声明 scope 限制，symlink 会解析后检查，不能越界。
 - 默认预算为 60,000 tokens、20 次工具调用、60 秒；单次调用最多 4 个任务，跨调用共享 2 个并发槽位。请求只能降低预算。
 - 所有子调用经 `ctx.runWithParent()` 进入父会话的统一执行钩子，继承父策略、审批和 `tool_policy_decision`；没有独立放行路径。

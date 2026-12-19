@@ -95,6 +95,6 @@ Exhausting the token or tool-call budget disables further tools but still lets t
 A delegate uses a fresh in-memory `Agent`, not a separate `SessionManager`, so it writes no child JSONL file. The parent session stores only the `task` tool call and its result.
 
 - Child calls are recorded in the parent result's `nestedCalls`, with their `agentId`, status, duration, and bounded arguments. A call the parent policy blocks before execution has no record; a call refused by the task's scope appears as an error record because the scope check runs inside the child tool.
-- Child usage is appended to the parent session as a `subagent` usage entry, keyed by the task's trace and status.
+- Child usage is appended to the parent session as a `subagent` usage entry. Its fields are `kind: "subagent"`, the child `provider` and `model`, the combined child `usage`, and a `note` of the form `trace <session id> task <index> <status>`. The index matches `details.tasks[].index`; `status` is `completed`, `partial`, `cancelled`, or `failed`. There is no separate task field.
 - Child messages, including its system prompt, task brief, and read results, do not enter the parent transcript.
 - The parent's trace is shared with the child and appears in the brief, budget notices, and result rendering.

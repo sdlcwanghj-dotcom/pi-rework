@@ -112,10 +112,20 @@ Emitted when the user changes the thinking/reasoning level.
 
 ### UsageEntry
 
-Records model-attributed usage that is not an assistant message and does not participate in LLM context. `kind` is an arbitrary string identifying the operation; for example, cache warming uses `"cache_warm"`. Extensions write usage entries with [`pi.appendUsage()`](extensions.md#piappendusagerecord).
+Records model-attributed usage that is not an assistant message and does not participate in LLM context. `kind` is an arbitrary string identifying the operation; for example, cache warming uses `"cache_warm"` and a read-only task delegate uses `"subagent"`. Extensions write usage entries with [`pi.appendUsage()`](extensions.md#piappendusagerecord).
 
 ```json
 {"type":"usage","id":"f6g7h8i9","parentId":"e5f6g7h8","timestamp":"2024-12-03T14:08:00.000Z","kind":"cache_warm","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":0,"output":0,"cacheRead":50000,"cacheWrite":0,"totalTokens":50000,"cost":{"input":0,"output":0,"cacheRead":0.015,"cacheWrite":0,"total":0.015}}}
+```
+
+Fields:
+- `kind`: the operation that produced the usage. It is not a closed union; readers must accept kinds they do not know.
+- `provider`, `model`: the model that produced the usage.
+- `usage`: token counts and cost for that operation.
+- `note`: optional human-readable qualifier. For `subagent` entries it is `trace <session id> task <index> <status>`, where `index` matches `details.tasks[].index` in the parent `task` result and `status` is `completed`, `partial`, `cancelled`, or `failed`.
+
+```json
+{"type":"usage","id":"g7h8i9j0","parentId":"f6g7h8i9","timestamp":"2024-12-03T14:09:00.000Z","kind":"subagent","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1200,"output":300,"cacheRead":0,"cacheWrite":0,"totalTokens":1500,"cost":{"input":0.0036,"output":0.0045,"cacheRead":0,"cacheWrite":0,"total":0.0081}},"note":"trace session-123 task 1 completed"}
 ```
 
 Usage entries contribute to session token and cost totals. Pi hides them from the conversation tree. Consumers should treat unknown `kind` values as normal usage rather than rejecting them.

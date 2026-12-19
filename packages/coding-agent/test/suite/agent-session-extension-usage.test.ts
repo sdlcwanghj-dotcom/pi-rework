@@ -52,4 +52,43 @@ describe("pi.appendUsage", () => {
 			tokens: 100,
 		});
 	});
+
+	it("keeps an unknown usage kind as normal usage", async () => {
+		let api: ExtensionAPI | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					api = pi;
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		await harness.session.prompt("one");
+		const before = harness.session.getSessionStats();
+		api?.appendUsage({
+			kind: "future.extension_usage",
+			provider: "future-provider",
+			model: "future-model",
+			usage: subagentUsage,
+			note: "unknown kinds stay countable",
+		});
+		const after = harness.session.getSessionStats();
+		const usage = harness.sessionManager.getBranch().filter((entry) => entry.type === "usage");
+
+		expect(usage).toHaveLength(1);
+		expect(usage[0]).toMatchObject({
+			kind: "future.extension_usage",
+			provider: "future-provider",
+			model: "future-model",
+			note: "unknown kinds stay countable",
+		});
+		expect(after.tokens.total).toBe(before.tokens.total + subagentUsage.totalTokens);
+		expect(after.cost).toBeCloseTo(before.cost + subagentUsage.cost.total);
+		expect(getUsageCostBreakdown(harness.sessionManager.getEntries())).toContainEqual({
+			key: "future-provider/future-model",
+			cost: 1,
+			tokens: 100,
+		});
+	});
 });
