@@ -814,6 +814,7 @@ describe("InteractiveMode.showLoadedResources", () => {
 			},
 			sessionManager: {
 				getCwd: () => options.cwd ?? "/tmp/project",
+				getBranch: () => [],
 			},
 			session: {
 				promptTemplates: [],
@@ -823,7 +824,7 @@ describe("InteractiveMode.showLoadedResources", () => {
 				},
 				resourceLoader: {
 					getPathMetadata: () => new Map(),
-					getAgentsFiles: () => ({ agentsFiles: options.contextFiles ?? [] }),
+					getAgentsFiles: () => ({ agentsFiles: options.contextFiles ?? [], diagnostics: [] }),
 					getSystemPromptSource: () => options.systemPromptSource,
 					getAppendSystemPromptSources: () => options.appendSystemPromptSources ?? [],
 					getSkills: () => ({

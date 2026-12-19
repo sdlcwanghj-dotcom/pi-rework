@@ -24,6 +24,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { type RecordedFileEffects, readRecordedFileEffects } from "../memory/task-memory.ts";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -52,6 +53,8 @@ import {
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Calls whose file effects could not be determined. */
+	unknownFiles?: string[];
 }
 
 /**
@@ -61,6 +64,8 @@ function extractFileOperations(
 	messages: AgentMessage[],
 	entries: SessionEntry[],
 	prevCompactionIndex: number,
+	recorded: Map<string, RecordedFileEffects>,
+	cwd: string,
 ): FileOperations {
 	const fileOps = createFileOps();
 
@@ -76,12 +81,15 @@ function extractFileOperations(
 			if (Array.isArray(details.modifiedFiles)) {
 				for (const f of details.modifiedFiles) fileOps.edited.add(f);
 			}
+			if (Array.isArray(details.unknownFiles)) {
+				for (const f of details.unknownFiles) fileOps.unknown.add(f);
+			}
 		}
 	}
 
 	// Extract from tool calls in messages
 	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
+		extractFileOpsFromMessage(msg, fileOps, recorded, cwd);
 	}
 
 	return fileOps;
@@ -111,6 +119,8 @@ export interface CompactionResult<T = unknown> {
 	usage?: Usage;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
+	/** Wall-clock time spent generating the summary, including retries. */
+	elapsedMs?: number;
 }
 
 // ============================================================================
@@ -527,6 +537,9 @@ Use this EXACT format:
 ### Blocked
 - [Issues preventing progress, if any]
 
+## Failed Attempts
+- [What was tried and why it failed, with exact errors; or "(none)"]
+
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
 
@@ -564,6 +577,9 @@ Use this EXACT format:
 
 ### Blocked
 - [Current blockers - remove if resolved]
+
+## Failed Attempts
+- [Preserve earlier failed attempts and their errors; remove only when verified irrelevant]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
@@ -861,6 +877,7 @@ function findProjectedCutPoint(
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	cwd: string = process.cwd(),
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -903,12 +920,13 @@ export function prepareCompaction(
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
 
 	// Extract file operations from edited model-visible messages and the previous compaction.
-	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
+	const recorded = readRecordedFileEffects(pathEntries);
+	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex, recorded, cwd);
 
 	// Also extract file ops from turn prefix if splitting
 	if (cutPoint.isSplitTurn) {
 		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
+			extractFileOpsFromMessage(msg, fileOps, recorded, cwd);
 		}
 	}
 
@@ -1042,8 +1060,8 @@ export async function compact(
 	}
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const { readFiles, modifiedFiles, unknownFiles } = computeFileLists(fileOps);
+	summary += formatFileOperations(readFiles, modifiedFiles, unknownFiles);
 
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no UUID - session may need migration");
@@ -1054,7 +1072,7 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
-		details: { readFiles, modifiedFiles } as CompactionDetails,
+		details: { readFiles, modifiedFiles, ...(unknownFiles.length > 0 ? { unknownFiles } : {}) } as CompactionDetails,
 	};
 }
 

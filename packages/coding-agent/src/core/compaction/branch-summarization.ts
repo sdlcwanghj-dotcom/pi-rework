@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import type { RetryCallbacks, RetryPolicy } from "@earendil-works/pi-ai";
 import { contentText, normalizeContext } from "@earendil-works/pi-ai";
 import type { Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
+import { readRecordedFileEffects } from "../memory/task-memory.ts";
 import {
 	convertToLlm,
 	createBranchSummaryMessage,
@@ -41,6 +42,7 @@ export interface BranchSummaryResult {
 	usage?: Usage;
 	readFiles?: string[];
 	modifiedFiles?: string[];
+	unknownFiles?: string[];
 	aborted?: boolean;
 	error?: string;
 }
@@ -49,6 +51,8 @@ export interface BranchSummaryResult {
 export interface BranchSummaryDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Calls whose file effects could not be determined. */
+	unknownFiles?: string[];
 }
 
 export type { FileOperations } from "./utils.ts";
@@ -94,6 +98,8 @@ export interface GenerateBranchSummaryOptions {
 	retry?: RetryPolicy;
 	/** Optional callbacks for retry reporting (e.g. TUI retry indicators). */
 	callbacks?: RetryCallbacks;
+	/** Working directory used to store recorded absolute paths as project-relative paths. */
+	cwd?: string;
 }
 
 // ============================================================================
@@ -201,10 +207,15 @@ function getMessageFromEntry(entry: SessionEntry, edit?: ContextEditEntry): Agen
  * @param entries - Entries in chronological order
  * @param tokenBudget - Maximum tokens to include (0 = no limit)
  */
-export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: number = 0): BranchPreparation {
+export function prepareBranchEntries(
+	entries: SessionEntry[],
+	tokenBudget: number = 0,
+	cwd: string = process.cwd(),
+): BranchPreparation {
 	const messages: AgentMessage[] = [];
 	const fileOps = createFileOps();
 	let totalTokens = 0;
+	const recorded = readRecordedFileEffects(entries);
 
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
 	// This ensures we capture cumulative file tracking from nested branch summaries
@@ -220,6 +231,9 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 				for (const f of details.modifiedFiles) {
 					fileOps.edited.add(f);
 				}
+			}
+			if (Array.isArray(details.unknownFiles)) {
+				for (const f of details.unknownFiles) fileOps.unknown.add(f);
 			}
 		}
 	}
@@ -237,7 +251,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 		if (!message) continue;
 
 		// Extract file ops from assistant messages (tool calls)
-		extractFileOpsFromMessage(message, fileOps);
+		extractFileOpsFromMessage(message, fileOps, recorded, cwd);
 
 		const tokens = estimateTokens(message);
 
@@ -291,6 +305,9 @@ Use this EXACT format:
 ### Blocked
 - [Issues preventing progress, if any]
 
+## Failed Attempts
+- [What was tried in this branch and why it failed, with exact errors; or "(none)"]
+
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
 
@@ -322,13 +339,14 @@ export async function generateBranchSummary(
 		streamFn,
 		retry,
 		callbacks,
+		cwd = process.cwd(),
 	} = options;
 
 	// Token budget = context window minus reserved space for prompt + response
 	const contextWindow = model.contextWindow || 128000;
 	const tokenBudget = contextWindow - reserveTokens;
 
-	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget);
+	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget, cwd);
 
 	if (messages.length === 0) {
 		return { summary: "No content to summarize" };
@@ -387,13 +405,14 @@ export async function generateBranchSummary(
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
 
 	// Compute file lists and append to summary
-	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
+	const { readFiles, modifiedFiles, unknownFiles } = computeFileLists(fileOps);
+	summary += formatFileOperations(readFiles, modifiedFiles, unknownFiles);
 
 	return {
 		summary: summary || "No summary generated",
 		usage: response.usage,
 		readFiles,
 		modifiedFiles,
+		...(unknownFiles.length > 0 ? { unknownFiles } : {}),
 	};
 }

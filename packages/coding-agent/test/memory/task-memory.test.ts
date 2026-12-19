@@ -1,0 +1,151 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	applyToolFileEffects,
+	emptyTaskMemory,
+	parseTaskMemorySnapshot,
+	readTaskMemory,
+	refreshTaskMemoryStaleness,
+	renderTaskFacts,
+	renderTaskState,
+	updateTaskMemory,
+} from "../../src/core/memory/task-memory.ts";
+import type { SessionEntry } from "../../src/core/session-manager.ts";
+
+const tempDirs: string[] = [];
+
+function tempDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-memory-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("task memory", () => {
+	it("adds facts unverified until a verification basis is given", () => {
+		const cwd = tempDir();
+		writeFileSync(join(cwd, "a.ts"), "export const a = 1;\n");
+		const added = updateTaskMemory(
+			emptyTaskMemory(),
+			{ addFacts: [{ id: "f1", statement: "a.ts exports a", sources: ["a.ts"] }] },
+			cwd,
+			"2026-01-01T00:00:00.000Z",
+		);
+		expect(added.facts[0]).toMatchObject({ id: "f1", status: "unverified", sources: [{ path: "a.ts" }] });
+
+		const verified = updateTaskMemory(
+			added,
+			{ updateFacts: [{ id: "f1", verifiedBy: "npm run check" }] },
+			cwd,
+			"2026-01-01T00:01:00.000Z",
+		);
+		expect(verified.facts[0]).toMatchObject({ status: "verified", verifiedBy: "npm run check" });
+	});
+
+	it("does not let an edit restore trust without verifying again", () => {
+		const cwd = tempDir();
+		writeFileSync(join(cwd, "a.ts"), "one\n");
+		const verified = updateTaskMemory(
+			emptyTaskMemory(),
+			{ addFacts: [{ id: "f1", statement: "a is one", sources: ["a.ts"], verifiedBy: "read a.ts" }] },
+			cwd,
+		);
+		const edited = updateTaskMemory(verified, { updateFacts: [{ id: "f1", statement: "a is two" }] }, cwd);
+		expect(edited.facts[0].status).toBe("unverified");
+		expect(edited.facts[0].verifiedBy).toBeUndefined();
+		expect(() => updateTaskMemory(verified, { updateFacts: [{ id: "f1", status: "verified" }] }, cwd)).toThrow(
+			"needs verifiedBy",
+		);
+	});
+
+	it("keeps verification when an update does not change the subject", () => {
+		const cwd = tempDir();
+		writeFileSync(join(cwd, "a.ts"), "one\n");
+		const verified = updateTaskMemory(
+			emptyTaskMemory(),
+			{ addFacts: [{ id: "f1", statement: "a is one", sources: ["a.ts"], verifiedBy: "read a.ts" }] },
+			cwd,
+		);
+		const unchanged = updateTaskMemory(verified, { updateFacts: [{ id: "f1" }] }, cwd);
+		expect(unchanged.facts[0]).toEqual(verified.facts[0]);
+	});
+
+	it("marks only verified facts stale when a tracked file is modified", () => {
+		const cwd = tempDir();
+		writeFileSync(join(cwd, "a.ts"), "one\n");
+		const base = updateTaskMemory(
+			emptyTaskMemory(),
+			{
+				addFacts: [
+					{ id: "f1", statement: "verified", sources: ["a.ts"], verifiedBy: "read" },
+					{ id: "f2", statement: "unverified", sources: ["a.ts"] },
+				],
+			},
+			cwd,
+		);
+		const result = applyToolFileEffects(base, { read: [], modified: [join(cwd, "a.ts")] }, "bash", cwd);
+		expect(result.changed).toBe(true);
+		expect(result.snapshot.facts.find((fact) => fact.id === "f1")?.status).toBe("stale");
+		expect(result.snapshot.facts.find((fact) => fact.id === "f2")?.status).toBe("unverified");
+	});
+
+	it("marks verified facts stale for unknown tool effects and when the source changes on disk", () => {
+		const cwd = tempDir();
+		const file = join(cwd, "a.ts");
+		writeFileSync(file, "one\n");
+		const verified = updateTaskMemory(
+			emptyTaskMemory(),
+			{ addFacts: [{ id: "f1", statement: "a is one", sources: ["a.ts"], verifiedBy: "read" }] },
+			cwd,
+		);
+		const unknown = applyToolFileEffects(verified, { read: [], modified: [], unknown: "tool x" }, "x", cwd);
+		expect(unknown.snapshot.facts[0].status).toBe("stale");
+		expect(unknown.snapshot.facts[0].staleReason).toContain("tool x");
+
+		writeFileSync(file, "two\n");
+		const refreshed = refreshTaskMemoryStaleness(verified, cwd);
+		expect(refreshed.changed).toBe(true);
+		expect(refreshed.snapshot.facts[0].status).toBe("stale");
+		expect(refreshed.snapshot.facts[0].staleReason).toContain("source changed");
+	});
+
+	it("reads the newest valid snapshot from the branch and renders stale facts for re-verification", () => {
+		const snapshot = updateTaskMemory(
+			emptyTaskMemory(),
+			{
+				task: { goal: "ship memory", constraints: ["do not change the interface"], blockers: ["none"] },
+				addFacts: [{ id: "f1", statement: "api is stable", sources: ["src/api.ts"] }],
+			},
+			"/repo",
+		);
+		const branch = [
+			{ type: "custom", id: "c1", parentId: null, timestamp: "", customType: "pi.memory.task", data: snapshot },
+		] as SessionEntry[];
+		expect(readTaskMemory(branch).task.constraints).toEqual(["do not change the interface"]);
+		expect(renderTaskState(readTaskMemory(branch))).toContain("do not change the interface");
+		expect(renderTaskFacts(readTaskMemory(branch))).toContain("UNVERIFIED");
+	});
+
+	it("drops malformed stored facts instead of crashing prompt assembly", () => {
+		const parsed = parseTaskMemorySnapshot({
+			version: 1,
+			updatedAt: "2026-01-01T00:00:00.000Z",
+			task: { constraints: ["keep"] },
+			facts: [{ id: "f1", statement: "ok", status: "stale", sources: [{ path: "a.ts", kind: "weird" }] }, { id: 2 }],
+		});
+		expect(parsed?.facts).toHaveLength(1);
+		expect(parsed?.facts[0]).toMatchObject({ id: "f1", status: "stale", sources: [{ path: "a.ts" }] });
+		expect(
+			parseTaskMemorySnapshot({
+				version: 1,
+				task: {},
+				facts: [{ id: "f2", statement: "claims trust", status: "verified", sources: [] }],
+			})?.facts[0].status,
+		).toBe("unverified");
+	});
+});

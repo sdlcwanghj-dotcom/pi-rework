@@ -2,8 +2,10 @@
  * Shared utilities for compaction and branch summarization.
  */
 
+import { isAbsolute, relative, sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type Message } from "@earendil-works/pi-ai";
+import type { RecordedFileEffects } from "../memory/task-memory.ts";
 import { sliceHead } from "../tools/truncate.ts";
 
 // ============================================================================
@@ -14,6 +16,8 @@ export interface FileOperations {
 	read: Set<string>;
 	written: Set<string>;
 	edited: Set<string>;
+	/** Tool calls whose effects could not be determined; each entry names the tool and why. */
+	unknown: Set<string>;
 }
 
 export function createFileOps(): FileOperations {
@@ -21,6 +25,7 @@ export function createFileOps(): FileOperations {
 		read: new Set(),
 		written: new Set(),
 		edited: new Set(),
+		unknown: new Set(),
 	};
 }
 
@@ -28,10 +33,20 @@ export function createFileOps(): FileOperations {
  * Extract file operations from tool calls in an assistant message, or from the nested calls
  * recorded on a tool result.
  */
-export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOperations): void {
+export function extractFileOpsFromMessage(
+	message: AgentMessage,
+	fileOps: FileOperations,
+	recorded?: Map<string, RecordedFileEffects>,
+	cwd?: string,
+): void {
 	if (message.role === "toolResult") {
+		addRecordedFileOps(recorded?.get(message.toolCallId), fileOps, cwd);
 		// Calls made from codemode scripts are recorded on the script's result.
-		for (const call of message.nestedCalls?.calls ?? []) addFileOp(call.name, call.arguments, fileOps);
+		for (const call of message.nestedCalls?.calls ?? []) {
+			if (!addRecordedFileOps(recorded?.get(call.id), fileOps, cwd)) {
+				addFileOp(call.name, call.arguments, fileOps);
+			}
+		}
 		return;
 	}
 	if (message.role !== "assistant") return;
@@ -41,8 +56,31 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOp
 		if (typeof block !== "object" || block === null) continue;
 		if (!("type" in block) || block.type !== "toolCall") continue;
 		if (!("arguments" in block) || !("name" in block)) continue;
-		addFileOp(block.name, block.arguments as Record<string, unknown> | undefined, fileOps);
+		if (!addRecordedFileOps(recorded?.get(block.id), fileOps, cwd)) {
+			addFileOp(block.name, block.arguments as Record<string, unknown> | undefined, fileOps);
+		}
 	}
+}
+
+/** Store paths in compaction details as project-relative POSIX paths when they are inside the cwd. */
+function detailPath(path: string, cwd: string | undefined): string {
+	if (!cwd || !isAbsolute(path)) return path;
+	const relativePath = relative(cwd, path);
+	if (!relativePath || relativePath.startsWith("..") || relativePath.startsWith(sep)) return path;
+	return relativePath.split(sep).join("/");
+}
+
+/** Add a recorded call's effects; false when this call has no record. */
+function addRecordedFileOps(
+	record: RecordedFileEffects | undefined,
+	fileOps: FileOperations,
+	cwd: string | undefined,
+): boolean {
+	if (!record) return false;
+	for (const path of record.read) fileOps.read.add(detailPath(path, cwd));
+	for (const path of record.modified) fileOps.written.add(detailPath(path, cwd));
+	if (record.unknown) fileOps.unknown.add(record.unknown);
+	return true;
 }
 
 function addFileOp(toolName: string, args: Record<string, unknown> | undefined, fileOps: FileOperations): void {
@@ -65,23 +103,34 @@ function addFileOp(toolName: string, args: Record<string, unknown> | undefined, 
  * Compute final file lists from file operations.
  * Returns readFiles (files only read, not modified) and modifiedFiles.
  */
-export function computeFileLists(fileOps: FileOperations): { readFiles: string[]; modifiedFiles: string[] } {
+export function computeFileLists(fileOps: FileOperations): {
+	readFiles: string[];
+	modifiedFiles: string[];
+	unknownFiles: string[];
+} {
 	const modified = new Set([...fileOps.edited, ...fileOps.written]);
 	const readOnly = [...fileOps.read].filter((f) => !modified.has(f)).sort();
 	const modifiedFiles = [...modified].sort();
-	return { readFiles: readOnly, modifiedFiles };
+	return { readFiles: readOnly, modifiedFiles, unknownFiles: [...fileOps.unknown].sort() };
 }
 
 /**
  * Format file operations as XML tags for summary.
  */
-export function formatFileOperations(readFiles: string[], modifiedFiles: string[]): string {
+export function formatFileOperations(
+	readFiles: string[],
+	modifiedFiles: string[],
+	unknownFiles: string[] = [],
+): string {
 	const sections: string[] = [];
 	if (readFiles.length > 0) {
 		sections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
 	}
 	if (modifiedFiles.length > 0) {
 		sections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
+	}
+	if (unknownFiles.length > 0) {
+		sections.push(`<unknown-files>\n${unknownFiles.join("\n")}\n</unknown-files>`);
 	}
 	if (sections.length === 0) return "";
 	return `\n\n${sections.join("\n\n")}`;

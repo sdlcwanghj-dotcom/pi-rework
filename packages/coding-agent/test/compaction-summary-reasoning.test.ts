@@ -136,7 +136,7 @@ describe("generateSummary reasoning options", () => {
 			isSplitTurn: true,
 			tokensBefore: 100,
 			previousSummary: "previous checkpoint",
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			fileOps: { read: new Set(), written: new Set(), edited: new Set(), unknown: new Set() },
 			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
 		};
 
@@ -160,7 +160,7 @@ describe("generateSummary reasoning options", () => {
 			isSplitTurn: true,
 			tokensBefore: 100,
 			previousSummary: "previous checkpoint",
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			fileOps: { read: new Set(), written: new Set(), edited: new Set(), unknown: new Set() },
 			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
 		};
 
@@ -187,7 +187,7 @@ describe("generateSummary reasoning options", () => {
 			turnPrefixMessages: messages,
 			isSplitTurn: true,
 			tokensBefore: 100,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			fileOps: { read: new Set(), written: new Set(), edited: new Set(), unknown: new Set() },
 			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
 		};
 
@@ -220,7 +220,7 @@ describe("generateSummary reasoning options", () => {
 			turnPrefixMessages: messages,
 			isSplitTurn: true,
 			tokensBefore: 100,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			fileOps: { read: new Set(), written: new Set(), edited: new Set(), unknown: new Set() },
 			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
 		};
 
@@ -303,7 +303,7 @@ describe("generateSummary reasoning options", () => {
 			turnPrefixMessages: messages,
 			isSplitTurn: true,
 			tokensBefore: 600000,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+			fileOps: { read: new Set(), written: new Set(), edited: new Set(), unknown: new Set() },
 			settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
 		};
 

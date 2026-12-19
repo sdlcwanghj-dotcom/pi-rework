@@ -143,6 +143,18 @@ import {
 	type GitRewindHost,
 } from "./git-rewind.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
+import { resolveToolFileEffects } from "./memory/file-effects.ts";
+import { readProjectMemory, renderProjectMemory } from "./memory/project-memory.ts";
+import {
+	applyToolFileEffects,
+	FILE_EFFECTS_ENTRY_TYPE,
+	type RecordedFileEffects,
+	readTaskMemory,
+	refreshTaskMemoryStaleness,
+	renderTaskFacts,
+	renderTaskState,
+	writeTaskMemory,
+} from "./memory/task-memory.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
@@ -273,7 +285,7 @@ export type AgentSessionEvent =
 			steering: readonly string[];
 			followUp: readonly string[];
 	  }
-	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
+	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow"; startedAt: number }
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
@@ -283,6 +295,9 @@ export type AgentSessionEvent =
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
+			/** Wall-clock time from `compaction_start` to this event. */
+			elapsedMs: number;
+			startedAt: number;
 			errorMessage?: string;
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
@@ -1469,6 +1484,7 @@ export class AgentSession {
 			this._callSources.delete(toolCall.id);
 			this._callToolNames.delete(toolCall.id);
 		}
+		this._recordToolFileEffects(toolCall.id, toolCall.name, args, parentToolCallId, agentId);
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
@@ -1506,6 +1522,46 @@ export class AgentSession {
 			isError: hookResult?.isError ?? isError,
 			usage: hookResult?.usage,
 		};
+	}
+
+	/**
+	 * Record what one call read or modified as a custom entry, and invalidate task facts whose
+	 * sources it touched. Unknown effects are recorded too; they mark every verified fact stale.
+	 */
+	private _recordToolFileEffects(
+		toolCallId: string,
+		toolName: string,
+		args: unknown,
+		parentToolCallId: string | undefined,
+		agentId: string | undefined,
+	): void {
+		const definition = this._toolDefinitions.get(toolName)?.definition;
+		const input = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : undefined;
+		const writePath = input ? this._writePath(toolName, input) : undefined;
+		const effects = resolveToolFileEffects({
+			toolName,
+			args: input,
+			cwd: this._cwd,
+			...(definition?.fileEffects ? { declared: definition.fileEffects } : {}),
+			...(definition?.annotations?.readOnlyHint !== undefined
+				? { readOnlyHint: definition.annotations.readOnlyHint }
+				: {}),
+			...(writePath ? { writePath } : {}),
+		});
+		const current = readTaskMemory(this.sessionManager.getBranch());
+		const applied = applyToolFileEffects(current, effects, toolName, this._cwd);
+		if (applied.changed) writeTaskMemory(this.sessionManager, applied.snapshot);
+		const recorded: RecordedFileEffects = {
+			toolCallId,
+			toolName,
+			source: parentToolCallId ? (agentId ? "agent" : "nested") : "model",
+			...(agentId ? { agentId } : {}),
+			...(parentToolCallId ? { parentToolCallId } : {}),
+			read: effects.read,
+			modified: effects.modified,
+			...(effects.unknown ? { unknown: effects.unknown } : {}),
+		};
+		this.sessionManager.appendCustomEntry(FILE_EFFECTS_ENTRY_TYPE, recorded);
 	}
 
 	/**
@@ -2335,6 +2391,7 @@ export class AgentSession {
 			...(definition.namespace ? { namespace: definition.namespace } : {}),
 			...(definition.annotations ? { annotations: { ...definition.annotations } } : {}),
 			...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
+			...(definition.fileEffects ? { fileEffects: definition.fileEffects } : {}),
 			sourceInfo,
 		}));
 	}
@@ -2559,11 +2616,15 @@ export class AgentSession {
 		const appendSystemPrompt = loaderAppendSystemPrompt.length > 0 ? loaderAppendSystemPrompt.join("\n\n") : "";
 		const loadedSkills = this._resourceLoader.getSkills().skills;
 		const loadedContextFiles = this._resourceLoader.getAgentsFiles().agentsFiles;
+		const memory = this._memoryPromptSections(false);
 
 		this._baseSystemPromptOptions = normalizeBuildSystemPromptOptions({
 			cwd: this._cwd,
 			skills: loadedSkills,
 			contextFiles: loadedContextFiles,
+			taskState: memory.taskState,
+			taskFacts: memory.taskFacts,
+			projectMemory: memory.projectMemory,
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
 			selectedTools: validToolNames,
@@ -2588,6 +2649,10 @@ export class AgentSession {
 		options: NormalizedBuildSystemPromptOptions,
 		messages: AgentMessage[] = this.agent.state.messages,
 	): SystemMessage | undefined {
+		const memory = this._memoryPromptSections(true);
+		options.taskState = memory.taskState;
+		options.taskFacts = memory.taskFacts;
+		options.projectMemory = memory.projectMemory;
 		options.selectedTools = this._applyToolLoadout(options.selectedTools).map((tool) => tool.name);
 		// The tool list and rules must match the declarations the request carries.
 		options.hiddenTools = [...this._hiddenDeclarations];
@@ -2598,6 +2663,26 @@ export class AgentSession {
 			buildSystemPromptSections(options),
 		);
 		return sections ? { role: "system", content: "", sections, timestamp: Date.now() } : undefined;
+	}
+
+	/**
+	 * Render the fixed memory sections. `persist` writes a refreshed stale flag back to the branch;
+	 * prompt preparation does, a prompt rebuild before prompt preparation does not.
+	 */
+	private _memoryPromptSections(persist: boolean): {
+		taskState: string;
+		taskFacts: string;
+		projectMemory: string;
+	} {
+		const current = readTaskMemory(this.sessionManager.getBranch());
+		const refreshed = refreshTaskMemoryStaleness(current, this._cwd);
+		if (persist && refreshed.changed) writeTaskMemory(this.sessionManager, refreshed.snapshot);
+		const project = readProjectMemory(this._cwd, this.settingsManager.isProjectTrusted());
+		return {
+			taskState: renderTaskState(refreshed.snapshot),
+			taskFacts: renderTaskFacts(refreshed.snapshot),
+			projectMemory: renderProjectMemory(project.memory) || "(none)",
+		};
 	}
 
 	/**
@@ -3717,7 +3802,8 @@ export class AgentSession {
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		await this.abort();
 		this._compactionAbortController = new AbortController();
-		this._emit({ type: "compaction_start", reason: "manual" });
+		const startedAt = Date.now();
+		this._emit({ type: "compaction_start", reason: "manual", startedAt });
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
@@ -3730,7 +3816,7 @@ export class AgentSession {
 			const settings = this.settingsManager.getCompactionSettings(model);
 			const pathEntries = this.sessionManager.getBranch();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, this._cwd);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -3797,15 +3883,21 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-			const newEntries = this.sessionManager.getEntries();
+			const elapsedMs = Date.now() - startedAt;
+			const compactionEntryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				{ reason: "manual", elapsedMs },
+			);
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
+			const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId) as CompactionEntry | undefined;
 
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
@@ -3823,6 +3915,7 @@ export class AgentSession {
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
+				elapsedMs,
 				details,
 			};
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
@@ -3833,6 +3926,8 @@ export class AgentSession {
 				result: compactionResult,
 				aborted: false,
 				willRetry: false,
+				elapsedMs,
+				startedAt,
 			});
 			return compactionResult;
 		} catch (error) {
@@ -3846,6 +3941,8 @@ export class AgentSession {
 				result: undefined,
 				aborted,
 				willRetry: false,
+				elapsedMs: Date.now() - startedAt,
+				startedAt,
 				errorMessage,
 			});
 			await this._emitSessionCompactFailed({
@@ -3975,6 +4072,8 @@ export class AgentSession {
 					result: undefined,
 					aborted: false,
 					willRetry: false,
+					elapsedMs: 0,
+					startedAt: Date.now(),
 					errorMessage,
 				});
 				await this._emitSessionCompactFailed({
@@ -4048,6 +4147,7 @@ export class AgentSession {
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
 		let started = false;
+		let startedAt = 0;
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
@@ -4057,7 +4157,7 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, this._cwd);
 			if (!preparation) {
 				return false;
 			}
@@ -4065,7 +4165,8 @@ export class AgentSession {
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
 			started = true;
-			this._emit({ type: "compaction_start", reason });
+			startedAt = Date.now();
+			this._emit({ type: "compaction_start", reason, startedAt });
 			abortController.signal.throwIfAborted();
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -4123,15 +4224,21 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
-			const newEntries = this.sessionManager.getEntries();
+			const elapsedMs = Date.now() - startedAt;
+			const compactionEntryId = this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				{ reason, elapsedMs },
+			);
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
 
 			// Get the saved compaction entry for the extension event
-			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
-				| CompactionEntry
-				| undefined;
+			const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId) as CompactionEntry | undefined;
 
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
@@ -4149,9 +4256,10 @@ export class AgentSession {
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
+				elapsedMs,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry, elapsedMs, startedAt });
 
 			if (willRetry) return true;
 
@@ -4173,6 +4281,8 @@ export class AgentSession {
 					result: undefined,
 					aborted,
 					willRetry: false,
+					elapsedMs: Date.now() - startedAt,
+					startedAt,
 					errorMessage,
 				});
 				await this._emitSessionCompactFailed({
@@ -5061,6 +5171,7 @@ export class AgentSession {
 					streamFn: this.agent.streamFunction,
 					retry: this.settingsManager.getRetrySettings(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),
+					cwd: this._cwd,
 				});
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };
@@ -5073,6 +5184,7 @@ export class AgentSession {
 				summaryDetails = {
 					readFiles: result.readFiles || [],
 					modifiedFiles: result.modifiedFiles || [],
+					...(result.unknownFiles ? { unknownFiles: result.unknownFiles } : {}),
 				};
 			} else if (extensionSummary) {
 				summaryText = extensionSummary.summary;

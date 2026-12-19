@@ -171,6 +171,8 @@ describe("InteractiveMode compaction events", () => {
 				result: { tokensBefore: number; summary: string; usage?: Usage } | undefined;
 				aborted: boolean;
 				willRetry: boolean;
+				elapsedMs: number;
+				startedAt: number;
 				errorMessage?: string;
 			},
 		) => Promise<void>;
@@ -185,6 +187,8 @@ describe("InteractiveMode compaction events", () => {
 			},
 			aborted: false,
 			willRetry: false,
+			elapsedMs: 1500,
+			startedAt: Date.now() - 1500,
 		});
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
@@ -201,6 +205,7 @@ describe("InteractiveMode compaction events", () => {
 			type: "compaction_cost",
 			kind: "compaction",
 			usage,
+			compaction: { reason: "manual", elapsedMs: 1500, tokensBefore: 123 },
 		});
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
 	});

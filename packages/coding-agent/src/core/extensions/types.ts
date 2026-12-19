@@ -667,6 +667,17 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	promptGuidelines?: string[];
 	/** Parameter schema (TypeBox) */
 	parameters: TParams;
+	/**
+	 * Which files calls of this tool may read or modify. Absent for built-in tools that resolve
+	 * their own effects from arguments; extensions and MCP tools use it to declare paths or that
+	 * their effects are unknown.
+	 */
+	fileEffects?: {
+		read?: readonly string[];
+		modified?: readonly string[];
+		/** The tool cannot determine its affected paths for a call. */
+		unknown?: boolean;
+	};
 	/** Optional provider-side constrained sampling request for this tool. Set false to explicitly disable it, equivalent to leaving it undefined. */
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	/** Controls whether ToolExecutionComponent renders the standard colored shell or the tool renders its own framing. */
@@ -2353,7 +2364,7 @@ export type GetActiveToolsHandler = () => string[];
 /** Tool info with name, description, parameter schema, prompt guidelines, and source metadata. */
 export type ToolInfo = Pick<
 	ToolDefinition,
-	"name" | "description" | "parameters" | "outputSchema" | "promptGuidelines" | "reachesTools"
+	"name" | "description" | "parameters" | "outputSchema" | "promptGuidelines" | "reachesTools" | "fileEffects"
 > & {
 	exposure: ToolExposure;
 	namespace?: ToolNamespace;

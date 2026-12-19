@@ -85,6 +85,7 @@ import {
 	detectCacheMiss,
 } from "../../core/cache-stats.ts";
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
+import { buildCompactionReport } from "../../core/compaction/compaction-report.ts";
 import { type CrashRecord, findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
 import type {
@@ -294,12 +295,18 @@ type CompactionCostNotice = {
 	type: "compaction_cost";
 	kind: "compaction" | "branch_summary";
 	usage: Usage;
+	/** Present for compactions: trigger, wall-clock time, and the context size they replaced. */
+	compaction?: { reason: "manual" | "threshold" | "overflow"; elapsedMs: number; tokensBefore: number };
 };
 
 type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
 
 function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
 	return "type" in item && item.type === "custom";
+}
+
+function recordedElapsed(elapsedMs: number | undefined): string {
+	return elapsedMs === undefined ? "duration not recorded" : `${(elapsedMs / 1000).toFixed(1)}s`;
 }
 
 function isCompactionCostNotice(item: RenderSessionItem): item is CompactionCostNotice {
@@ -2092,6 +2099,49 @@ export class InteractiveMode {
 				addLoadedSection("Context", contextCompactList, contextList);
 			}
 
+			const compactionReport = buildCompactionReport(this.sessionManager.getBranch());
+			if (compactionReport.latest) {
+				const report = compactionReport;
+				const renderCompaction = (): string => {
+					const latest = report.latest!;
+					const lines = [theme.bold("Compaction")];
+					lines.push(
+						`${theme.fg("dim", "Latest:")} ${latest.reason ?? "unknown reason"}, ${latest.fromExtension ? "extension" : "pi"}, ${new Date(latest.timestamp).toLocaleString()}`,
+					);
+					lines.push(
+						`${theme.fg("dim", "Replaced:")} ${formatTokens(latest.tokensBefore)} tokens (${recordedElapsed(latest.elapsedMs)})`,
+					);
+					if (latest.usageTokens !== undefined) {
+						const costText = latest.cost !== undefined && latest.cost > 0 ? `, $${latest.cost.toFixed(3)}` : "";
+						lines.push(`${theme.fg("dim", "Billed:")} ${formatTokens(latest.usageTokens)} tokens${costText}`);
+					}
+					if (report.history.length > 1) {
+						lines.push(`${theme.fg("dim", "History:")} ${report.history.length} compactions on this branch`);
+						const previous = report.history[report.history.length - 2];
+						lines.push(
+							`${theme.fg("dim", "Previous:")} ${previous.reason ?? "unknown reason"}, ${previous.fromExtension ? "extension" : "pi"}, ${new Date(previous.timestamp).toLocaleString()}`,
+						);
+						lines.push(
+							`${theme.fg("dim", "Previous replaced:")} ${formatTokens(previous.tokensBefore)} tokens (${recordedElapsed(previous.elapsedMs)})`,
+						);
+						if (previous.usageTokens !== undefined) {
+							const previousCost =
+								previous.cost !== undefined && previous.cost > 0 ? `, $${previous.cost.toFixed(3)}` : "";
+							lines.push(
+								`${theme.fg("dim", "Previous billed:")} ${formatTokens(previous.usageTokens)} tokens${previousCost}`,
+							);
+						}
+						lines.push(theme.fg("dim", "Previous summary:"));
+						lines.push(previous.summary);
+					}
+					lines.push(theme.fg("dim", "Summary:"));
+					lines.push(latest.summary);
+					return lines.join("\n");
+				};
+				this.loadedResourcesContainer.addChild(new Spacer(1));
+				this.loadedResourcesContainer.addChild(new ThemedText(renderCompaction, 0, 0));
+			}
+
 			const skills = skillsResult.skills;
 			if (skills.length > 0) {
 				const groups = this.buildScopeGroups(
@@ -2147,6 +2197,15 @@ export class InteractiveMode {
 				const warningLines = () => this.formatDiagnostics(skillDiagnostics, sourceInfos);
 				this.loadedResourcesContainer.addChild(
 					new ThemedText(() => `${theme.fg("warning", "[Skill warnings]")}\n${warningLines()}`, 0, 0),
+				);
+				this.loadedResourcesContainer.addChild(new Spacer(1));
+			}
+
+			const contextDiagnostics = this.session.resourceLoader.getAgentsFiles().diagnostics;
+			if (contextDiagnostics.length > 0) {
+				const warningLines = () => this.formatDiagnostics(contextDiagnostics, sourceInfos);
+				this.loadedResourcesContainer.addChild(
+					new ThemedText(() => `${theme.fg("warning", "[Context instructions]")}\n${warningLines()}`, 0, 0),
 				);
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 			}
@@ -3993,6 +4052,11 @@ export class InteractiveMode {
 							type: "compaction_cost",
 							kind: "compaction",
 							usage: event.result.usage,
+							compaction: {
+								reason: event.reason,
+								elapsedMs: event.elapsedMs,
+								tokensBefore: event.result.tokensBefore,
+							},
 						});
 					}
 					this.footer.invalidate();
@@ -4448,13 +4512,20 @@ export class InteractiveMode {
 	private addCompactionCostNotice(notice: CompactionCostNotice): void {
 		if (!this.settingsManager.getNotices().compactionCosts) return;
 
-		const { usage } = notice;
+		const { usage, compaction } = notice;
 		const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 		const cost = usage.cost.total >= 0.01 ? ` (~$${usage.cost.total.toFixed(2)})` : "";
 		const label = notice.kind === "compaction" ? "Compaction" : "Branch summary";
+		const detail = compaction
+			? `, ${compaction.reason}, ${(compaction.elapsedMs / 1000).toFixed(1)}s, replaced ${formatTokens(compaction.tokensBefore)} tokens`
+			: "";
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(
-			new ThemedText(() => theme.fg("warning", `${label}: ${formatTokens(tokens)} tokens billed${cost}`), 1, 0),
+			new ThemedText(
+				() => theme.fg("warning", `${label}: ${formatTokens(tokens)} tokens billed${cost}${detail}`),
+				1,
+				0,
+			),
 		);
 	}
 

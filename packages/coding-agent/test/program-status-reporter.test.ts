@@ -43,6 +43,8 @@ const compactionEnd = (
 	result: undefined,
 	aborted: options.aborted ?? false,
 	willRetry: false,
+	elapsedMs: 0,
+	startedAt: 0,
 	errorMessage: options.errorMessage,
 });
 
@@ -85,7 +87,7 @@ describe("ProgramStatusReporter", () => {
 		send(
 			{ type: "agent_start" },
 			assistantEnd("length"),
-			{ type: "compaction_start", reason: "overflow" },
+			{ type: "compaction_start", reason: "overflow", startedAt: 0 },
 			compactionEnd("overflow", { errorMessage: "Compaction failed\nstack" }),
 			settled,
 		);
@@ -93,7 +95,7 @@ describe("ProgramStatusReporter", () => {
 
 		send(
 			{ type: "agent_start" },
-			{ type: "compaction_start", reason: "threshold" },
+			{ type: "compaction_start", reason: "threshold", startedAt: 0 },
 			compactionEnd("threshold", { errorMessage: "Compaction failed" }),
 			assistantEnd("stop"),
 			settled,
@@ -103,17 +105,20 @@ describe("ProgramStatusReporter", () => {
 
 	it("reports compaction inside a run and the result of a manual compaction", () => {
 		const { send, last } = setup("Session");
-		send({ type: "agent_start" }, { type: "compaction_start", reason: "threshold" });
+		send({ type: "agent_start" }, { type: "compaction_start", reason: "threshold", startedAt: 0 });
 		expect(last()).toEqual({ state: "working", message: "Compacting context" });
 		send(compactionEnd("threshold"));
 		expect(last()).toEqual({ state: "working", message: "Session" });
 		send(assistantEnd("stop"), settled);
 
-		send({ type: "compaction_start", reason: "manual" }, compactionEnd("manual"));
+		send({ type: "compaction_start", reason: "manual", startedAt: 0 }, compactionEnd("manual"));
 		expect(last()).toEqual({ state: "done", message: "Session" });
-		send({ type: "compaction_start", reason: "manual" }, compactionEnd("manual", { errorMessage: "No model" }));
+		send(
+			{ type: "compaction_start", reason: "manual", startedAt: 0 },
+			compactionEnd("manual", { errorMessage: "No model" }),
+		);
 		expect(last()).toEqual({ state: "error", message: "No model" });
-		send({ type: "compaction_start", reason: "manual" }, compactionEnd("manual", { aborted: true }));
+		send({ type: "compaction_start", reason: "manual", startedAt: 0 }, compactionEnd("manual", { aborted: true }));
 		expect(last()).toEqual({ state: "idle" });
 	});
 

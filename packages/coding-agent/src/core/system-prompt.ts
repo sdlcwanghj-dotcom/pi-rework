@@ -37,6 +37,12 @@ export interface BuildSystemPromptOptions {
 	cwd: string;
 	/** Pre-loaded context files. */
 	contextFiles?: Array<{ path: string; content: string }>;
+	/** Current task state, rendered as the fixed `task_state` section. */
+	taskState?: string;
+	/** Current task facts, rendered as the fixed `task_facts` section. */
+	taskFacts?: string;
+	/** Editable project memory and re-verifiable suggestions, rendered as `project_memory`. */
+	projectMemory?: string;
 	/** Pre-loaded skills. */
 	skills?: Skill[];
 }
@@ -57,6 +63,9 @@ export type NormalizedBuildSystemPromptOptions = BuildSystemPromptOptions & {
 	appendSystemPrompt: string;
 	sections: Record<string, string>;
 	contextFiles: Array<{ path: string; content: string }>;
+	taskState?: string;
+	taskFacts?: string;
+	projectMemory?: string;
 	skills: Skill[];
 };
 
@@ -85,6 +94,9 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 		model: input.model ? { ...input.model } : undefined,
 		cwd: input.cwd,
 		contextFiles: (input.contextFiles ?? []).map((file) => ({ ...file })),
+		taskState: input.taskState,
+		taskFacts: input.taskFacts,
+		projectMemory: input.projectMemory,
 		skills: (input.skills ?? []).map((skill) => ({ ...skill })),
 	};
 }
@@ -157,6 +169,9 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		model,
 		cwd,
 		contextFiles,
+		taskState,
+		taskFacts,
+		projectMemory,
 		skills,
 	} = options;
 
@@ -189,6 +204,9 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 
 	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;
 	if (contextFiles.length > 0) promptSections.project_context = renderProjectContext(contextFiles);
+	if (taskState !== undefined) promptSections.task_state = taskState.trim() || "(none)";
+	if (taskFacts !== undefined) promptSections.task_facts = taskFacts.trim() || "(none)";
+	if (projectMemory !== undefined) promptSections.project_memory = projectMemory.trim() || "(none)";
 	// A hidden reader is still reachable through another tool, so skills stay but the hint names no tool.
 	const readers = ["read", "bash"] as const;
 	const skillFileReadTool =
