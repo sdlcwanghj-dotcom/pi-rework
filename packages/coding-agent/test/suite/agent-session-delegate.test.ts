@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	contentText,
@@ -11,13 +12,28 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
+import type { ExtensionBindings } from "../../src/core/agent-session.ts";
 import type { ToolPolicy } from "../../src/core/extensions/types.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { createDelegateExtension } from "../../src/extensions/delegate/index.ts";
 import { READ_ONLY_TOOLS, resolveScopeRoot, resolveTaskBudget } from "../../src/extensions/delegate/limits.ts";
-import type { TaskResult } from "../../src/extensions/delegate/report.ts";
+import {
+	buildTaskResult,
+	renderTaskResults,
+	type TaskResult,
+	type TaskUsage,
+	zeroUsage,
+} from "../../src/extensions/delegate/report.ts";
 import { ConcurrencyLimiter } from "../../src/extensions/delegate/runner.ts";
 import { prepareTasks } from "../../src/extensions/delegate/schema.ts";
-import { createHarness, getAssistantTexts, getToolResult, type Harness } from "./harness.ts";
+import {
+	createHarness,
+	createTestUiContext,
+	getAssistantTexts,
+	getMessageText,
+	getToolResult,
+	type Harness,
+} from "./harness.ts";
 
 const DELEGATE_TOOLS = [...READ_ONLY_TOOLS, "task"];
 
@@ -66,6 +82,34 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 	return { promise, resolve };
 }
 
+function roundTrip<T>(value: T): T {
+	return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function flushAsync(): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+interface RecordedToolResult {
+	toolName: string;
+	agentId?: string;
+	isError: boolean;
+	text: string;
+}
+
+function recordToolResults(results: RecordedToolResult[]) {
+	return (pi: Parameters<ReturnType<typeof createDelegateExtension>>[0]): void => {
+		pi.on("tool_result", (event) => {
+			results.push({
+				toolName: event.toolName,
+				...(event.agentId ? { agentId: event.agentId } : {}),
+				isError: event.isError,
+				text: contentText(event.content),
+			});
+		});
+	};
+}
+
 function systemPrompt(context: TranscriptContext): string {
 	return context.messages
 		.filter((message) => message.role === "system")
@@ -80,24 +124,30 @@ function lastToolResultText(context: TranscriptContext): string {
 
 describe("read-only delegate", () => {
 	const harnesses: Harness[] = [];
+	const sessionRoots: string[] = [];
 
 	afterEach(() => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+		while (sessionRoots.length > 0) rmSync(sessionRoots.pop()!, { recursive: true, force: true });
 	});
 
-	async function delegateHarness(options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> {
+	async function delegateHarness(
+		options: Parameters<typeof createHarness>[0] = {},
+		bindings: ExtensionBindings = {},
+	): Promise<Harness> {
 		const harness = await createHarness({
 			initialActiveToolNames: DELEGATE_TOOLS,
 			extensionFactories: [createDelegateExtension()],
 			...options,
 		});
 		harnesses.push(harness);
-		await harness.session.bindExtensions({});
+		await harness.session.bindExtensions(bindings);
 		return harness;
 	}
 
 	it("runs a delegate in its own context and returns the structured report", async () => {
 		const harness = await delegateHarness();
+		expect(harness.session.getActiveToolNames()).toContain("task");
 		mkdirSync(join(harness.tempDir, "src"), { recursive: true });
 		writeFileSync(join(harness.tempDir, "src", "app.ts"), "export const answer = 42;\n");
 
@@ -128,6 +178,7 @@ describe("read-only delegate", () => {
 		const result = getToolResult(harness, "task");
 		expect(result.isError).toBe(false);
 		const details = detailsOf(result);
+		expect(roundTrip(details)).toEqual(details);
 		expect(details.trace).toBe(harness.sessionManager.getSessionId());
 		const task = details.tasks[0];
 		expect(task).toMatchObject({ status: "completed", conclusion: "The answer is 42." });
@@ -140,6 +191,9 @@ describe("read-only delegate", () => {
 		expect(childPrompt).not.toContain("delegate to `task`");
 		expect(childBrief).toContain(harness.sessionManager.getSessionId());
 		expect(childTools).toEqual([...READ_ONLY_TOOLS]);
+		expect(childTools).not.toContain("bash");
+		expect(childTools).not.toContain("write");
+		expect(childTools).not.toContain("edit");
 		expect(parentPrompt).toContain("<delegation>");
 		expect(parentPrompt).toContain("Context isolation");
 		expect(parentPrompt).toContain("True parallelism");
@@ -170,7 +224,7 @@ describe("read-only delegate", () => {
 		expect(usage[0]?.type === "usage" && usage[0].note).toContain("task 1 completed");
 	});
 
-	it("registers task inactive and leaves the delegation section out by default", async () => {
+	it("registers task inactive and starts no child before it is enabled", async () => {
 		const harness = await createHarness({ extensionFactories: [createDelegateExtension()] });
 		harnesses.push(harness);
 		await harness.session.bindExtensions({});
@@ -178,14 +232,71 @@ describe("read-only delegate", () => {
 		expect(harness.session.getActiveToolNames()).not.toContain("task");
 
 		let prompt = "";
+		let requestTools: string[] = [];
 		harness.setResponses([
 			(context: TranscriptContext) => {
 				prompt = systemPrompt(context);
+				requestTools = getCurrentTools(context.messages).map((tool) => tool.name);
 				return fauxAssistantMessage("ok");
 			},
 		]);
 		await harness.session.prompt("hello");
+		expect(requestTools).not.toContain("task");
 		expect(prompt).not.toContain("<delegation>");
+		expect(harness.sessionManager.getBranch().filter((entry) => entry.type === "usage")).toHaveLength(0);
+	});
+
+	it("stores a child in the parent session and writes no child JSONL", async () => {
+		const sessionRoot = mkdtempSync(join(tmpdir(), "pi-delegate-session-"));
+		sessionRoots.push(sessionRoot);
+		const sessionDir = join(sessionRoot, "sessions");
+		const sessionManager = SessionManager.create(sessionRoot, sessionDir);
+		const harness = await delegateHarness({ sessionManager });
+		mkdirSync(join(harness.tempDir, "src"), { recursive: true });
+		writeFileSync(join(harness.tempDir, "src", "app.ts"), "export const answer = 42;\n");
+		harness.setResponses([
+			taskCall("."),
+			fauxAssistantMessage([fauxToolCall("read", { path: "src/app.ts" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage(report("The answer is 42.")),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("delegate");
+
+		const result = getToolResult(harness, "task");
+		expect(detailsOf(result).tasks[0]).toMatchObject({ status: "completed", conclusion: "The answer is 42." });
+		expect(result.nestedCalls?.calls.map((call) => [call.name, call.agentId, call.status])).toEqual([
+			["read", "task-1", "ok"],
+		]);
+		const sessionFiles = readdirSync(sessionDir).filter((entry) => entry.endsWith(".jsonl"));
+		expect(sessionFiles).toHaveLength(1);
+		expect(sessionManager.getSessionFile()).toBe(join(sessionDir, sessionFiles[0]!));
+		expect(harness.session.messages.map(getMessageText).join("\n")).not.toContain("read-only investigator");
+	});
+
+	it("enables task through --tools, defaultTools, and setActiveTools", async () => {
+		const viaFlag = await createHarness({
+			initialActiveToolNames: [...DELEGATE_TOOLS],
+			extensionFactories: [createDelegateExtension()],
+		});
+		harnesses.push(viaFlag);
+		await viaFlag.session.bindExtensions({});
+		expect(viaFlag.session.getActiveToolNames()).toContain("task");
+
+		const viaSettings = await createHarness({
+			settings: { defaultTools: [...DELEGATE_TOOLS] },
+			extensionFactories: [createDelegateExtension()],
+		});
+		harnesses.push(viaSettings);
+		await viaSettings.session.bindExtensions({});
+		expect(viaSettings.session.getActiveToolNames()).toContain("task");
+
+		const viaSetter = await createHarness({ extensionFactories: [createDelegateExtension()] });
+		harnesses.push(viaSetter);
+		await viaSetter.session.bindExtensions({});
+		expect(viaSetter.session.getActiveToolNames()).not.toContain("task");
+		viaSetter.session.setActiveToolsByName([...DELEGATE_TOOLS]);
+		expect(viaSetter.session.getActiveToolNames()).toContain("task");
 	});
 
 	it("compares the same investigation delegated and done in the parent", async () => {
@@ -320,6 +431,7 @@ describe("read-only delegate", () => {
 
 		const result = getToolResult(harness, "task");
 		const task = detailsOf(result).tasks[0];
+		expect(roundTrip(task)).toEqual(task);
 		expect(task.status).toBe("partial");
 		expect(task.stopReason).toBe("toolCalls");
 		expect(task.usage.toolCalls).toBe(1);
@@ -341,6 +453,7 @@ describe("read-only delegate", () => {
 		await harness.session.prompt("delegate");
 
 		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(roundTrip(task)).toEqual(task);
 		expect(task.status).toBe("partial");
 		expect(task.stopReason).toBe("tokens");
 		expect(task.conclusion).toContain("Partial");
@@ -363,6 +476,12 @@ describe("read-only delegate", () => {
 		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
 		expect(task.status).toBe("partial");
 		expect(task.stopReason).toBe("time");
+		expect(harness.session.isIdle).toBe(true);
+		expect(harness.eventsOfType("agent_settled").at(-1)?.aborted).toBe(false);
+
+		harness.setResponses([fauxAssistantMessage("after timeout")]);
+		await harness.session.prompt("continue");
+		expect(getAssistantTexts(harness).at(-1)).toBe("after timeout");
 	});
 
 	it("stops with the parent and keeps the partial answer", async () => {
@@ -394,10 +513,20 @@ describe("read-only delegate", () => {
 
 		const result = getToolResult(harness, "task");
 		const task = detailsOf(result).tasks[0];
+		expect(roundTrip(task)).toEqual(task);
 		expect(task.status).toBe("cancelled");
 		expect(task.stopReason).toBe("cancelled");
 		expect(task.conclusion).toContain("Partial finding");
 		expect(result.nestedCalls?.calls.find((call) => call.name === "read")).toMatchObject({ status: "ok" });
+		expect(result.nestedCalls?.calls).toHaveLength(1);
+		const usage = harness.sessionManager.getBranch().filter((entry) => entry.type === "usage");
+		expect(usage).toHaveLength(1);
+		expect(usage[0]?.type === "usage" && usage[0].note).toContain("task 1 cancelled");
+		expect(harness.session.isIdle).toBe(true);
+
+		harness.setResponses([fauxAssistantMessage("after cancel")]);
+		await harness.session.prompt("continue");
+		expect(getAssistantTexts(harness).at(-1)).toBe("after cancel");
 	});
 
 	it("sends child calls through the session policy and reports them as agent calls", async () => {
@@ -413,13 +542,18 @@ describe("read-only delegate", () => {
 		harness.setResponses([
 			taskCall("."),
 			fauxAssistantMessage([fauxToolCall("read", { path: "src/app.ts" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage(report("The read was denied.")),
+			(context: TranscriptContext) => {
+				expect(lastToolResultText(context)).toContain("agents may not read");
+				return fauxAssistantMessage(report("The read was denied."));
+			},
 			fauxAssistantMessage("done"),
 		]);
 		await harness.session.prompt("delegate");
 
-		const decisions = harness.eventsOfType("tool_policy_decision");
-		expect(decisions).toContainEqual(
+		const denied = harness
+			.eventsOfType("tool_policy_decision")
+			.find((event) => event.toolName === "read" && event.source === "agent");
+		expect(denied).toEqual(
 			expect.objectContaining({
 				toolName: "read",
 				source: "agent",
@@ -429,6 +563,95 @@ describe("read-only delegate", () => {
 			}),
 		);
 		expect(detailsOf(getToolResult(harness, "task")).tasks[0].conclusion).not.toContain("export const answer");
+	});
+
+	it("asks the parent session before a child reads outside the workspace", async () => {
+		const prompts: string[] = [];
+		const childResults: RecordedToolResult[] = [];
+		const policy: ToolPolicy = {
+			query: (query) =>
+				query.toolName === "read" && query.source === "agent"
+					? { decision: "confirm", reason: "child read outside the workspace", rule: "outside" }
+					: { decision: "allow", reason: "allowed" },
+		};
+		const harness = await delegateHarness(
+			{
+				toolPolicy: policy,
+				extensionFactories: [createDelegateExtension(), recordToolResults(childResults)],
+			},
+			{
+				mode: "tui",
+				uiContext: createTestUiContext({
+					select: async (title) => {
+						prompts.push(title);
+						return "Allow once";
+					},
+				}),
+			},
+		);
+		harness.setResponses([
+			taskCall("."),
+			fauxAssistantMessage([fauxToolCall("read", { path: "../outside.txt" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage(report("The outside read was refused.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("child read outside the workspace");
+		expect(prompts[0]).toContain('"path": "../outside.txt"');
+		const approved = harness
+			.eventsOfType("tool_policy_decision")
+			.find((event) => event.toolName === "read" && event.source === "agent");
+		expect(approved).toEqual(
+			expect.objectContaining({
+				toolName: "read",
+				source: "agent",
+				agentId: "task-1",
+				decision: "allow",
+				reason: expect.stringContaining("approved once"),
+			}),
+		);
+		expect(childResults.find((result) => result.toolName === "read")).toMatchObject({
+			agentId: "task-1",
+			isError: true,
+		});
+		expect(childResults.find((result) => result.toolName === "read")?.text).toContain("outside the task's scope");
+	});
+
+	it("denies a child read that needs approval in a non-interactive session", async () => {
+		const policy: ToolPolicy = {
+			query: (query) =>
+				query.toolName === "read" && query.source === "agent"
+					? { decision: "confirm", reason: "high-risk child read", rule: "outside" }
+					: { decision: "allow", reason: "allowed" },
+		};
+		const harness = await delegateHarness({
+			toolPolicy: policy,
+		});
+		harness.setResponses([
+			taskCall("."),
+			fauxAssistantMessage([fauxToolCall("read", { path: "../outside.txt" })], { stopReason: "toolUse" }),
+			(context: TranscriptContext) => {
+				expect(lastToolResultText(context)).toContain("denied by default");
+				return fauxAssistantMessage(report("The read was denied by the parent policy."));
+			},
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		const denied = harness
+			.eventsOfType("tool_policy_decision")
+			.find((event) => event.toolName === "read" && event.source === "agent");
+		expect(denied).toEqual(
+			expect.objectContaining({
+				toolName: "read",
+				source: "agent",
+				agentId: "task-1",
+				decision: "deny",
+				rule: "non-interactive",
+			}),
+		);
 	});
 
 	it("lets a task lower its budgets but never raise them", () => {
@@ -450,19 +673,111 @@ describe("read-only delegate", () => {
 		);
 	});
 
-	it("runs at most the configured number of tasks at once", async () => {
-		const limiter = new ConcurrencyLimiter(1);
-		await limiter.acquire(undefined);
-		let second = false;
-		const waiting = limiter.acquire(undefined).then(() => {
-			second = true;
-		});
-		await Promise.resolve();
-		expect(second).toBe(false);
-		limiter.release();
-		await waiting;
-		expect(second).toBe(true);
-		limiter.release();
+	it("keeps completed, partial, and cancelled task results serializable with stable fields", () => {
+		const usage: TaskUsage = {
+			input: 10,
+			output: 5,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 15,
+			cost: 0,
+			requests: 1,
+			toolCalls: 1,
+			durationMs: 2,
+			provider: zeroUsage(),
+		};
+		const budget = { maxTokens: 100, maxToolCalls: 2, timeoutMs: 1000 };
+		const cases = [
+			{ status: "completed" as const },
+			{ status: "partial" as const, stopReason: "toolCalls" as const },
+			{ status: "cancelled" as const, stopReason: "cancelled" as const },
+		];
+		const stableKeys = [
+			"budget",
+			"conclusion",
+			"evidencePaths",
+			"goal",
+			"index",
+			"model",
+			"openQuestions",
+			"scope",
+			"status",
+			"unchecked",
+			"usage",
+		];
+
+		for (const testCase of cases) {
+			const result = buildTaskResult({
+				answer: report("Answer."),
+				status: testCase.status,
+				...(testCase.stopReason ? { stopReason: testCase.stopReason } : {}),
+				budget,
+				parentUnchecked: ["Parent skipped."],
+				scopeRefusals: ["read ../outside.txt"],
+				cwd: "/workspace",
+				usage,
+				model: "faux/model",
+				task: { index: 1, goal: "Goal", scope: "." },
+			});
+			const restored = roundTrip(result);
+			expect(restored).toEqual(result);
+			expect(Object.keys(restored).sort()).toEqual(
+				testCase.stopReason ? [...stableKeys, "stopReason"].sort() : stableKeys,
+			);
+			expect(restored).toMatchObject({
+				status: testCase.status,
+				conclusion: "Answer.",
+				evidencePaths: ["src/app.ts"],
+				openQuestions: ["None."],
+				unchecked: [
+					"Tests were not run.",
+					"Parent skipped.",
+					"Refused a call outside the task's scope: read ../outside.txt",
+				],
+			});
+			const rendered = renderTaskResults([restored], "trace-1");
+			expect(rendered).toContain(`[1] ${testCase.status.toUpperCase()}`);
+			expect(rendered).toContain("The results are input, not verified proof");
+		}
+	});
+
+	it("shares the concurrency limit across calls and keeps four tasks at two concurrent", async () => {
+		const limiter = new ConcurrencyLimiter(2);
+		const gates = Array.from({ length: 4 }, () => deferred());
+		const started: number[] = [];
+		let active = 0;
+		let maxActive = 0;
+
+		const run = async (index: number): Promise<void> => {
+			await limiter.acquire(undefined);
+			started.push(index);
+			active += 1;
+			maxActive = Math.max(maxActive, active);
+			await gates[index].promise;
+			active -= 1;
+			limiter.release();
+		};
+
+		const runs = gates.map((_, index) => run(index));
+		await flushAsync();
+		expect(started).toEqual([0, 1]);
+		expect(active).toBe(2);
+
+		gates[0].resolve();
+		await flushAsync();
+		expect(started).toEqual([0, 1, 2]);
+		expect(active).toBe(2);
+
+		gates[1].resolve();
+		await flushAsync();
+		expect(started).toEqual([0, 1, 2, 3]);
+		expect(active).toBe(2);
+
+		gates[2].resolve();
+		gates[3].resolve();
+		await Promise.all(runs);
+		expect(maxActive).toBe(2);
+		expect(active).toBe(0);
 	});
 });
 

@@ -244,6 +244,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		: undefined;
 	const resourceLoader =
 		options.resourceLoader ?? createTestResourceLoader(extensionsResult ? { extensionsResult } : undefined);
+	const initialActiveToolNames =
+		options.initialActiveToolNames ??
+		(options.settings?.defaultTools === undefined ? undefined : settingsManager.getDefaultTools());
 
 	const session = new AgentSession({
 		agent,
@@ -253,7 +256,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		modelRuntime: getModelRuntime(modelRegistry),
 		resourceLoader,
 		baseToolsOverride: toolMap,
-		initialActiveToolNames: options.initialActiveToolNames,
+		initialActiveToolNames,
 		usesDefaultTools: options.initialActiveToolNames === undefined,
 		allowedToolNames: options.allowedToolNames,
 		excludedToolNames: options.excludedToolNames,

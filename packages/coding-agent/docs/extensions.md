@@ -2841,6 +2841,8 @@ A tool can run other tools with `ctx.executeTool(name, args, { signal, onUpdate 
 
 A tool that starts a child `Agent` wraps that run in `ctx.runWithParent(agent, run, name?)`. The child's calls are then decided and hooked like nested calls (`source: "agent"`, with its `agentId`), below the calling tool's own call. `ctx.sessionTools` gives the child its tools. A tool may run several children under one call; their calls share the parent's `nestedCalls` record and are told apart by `agentId`.
 
+Pi's built-in read-only `task` tool uses this interface. See [Subagents](subagents.md) for its activation, limits, permissions, result contract, and records.
+
 Nested calls go through argument validation and the `tool_call` and `tool_result` handlers like model-issued calls, and emit `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`. All of these events carry `parentToolCallId`, and their `toolCallId` is assigned by Pi as `<parent id>/<n>`. These IDs do not appear as tool calls or tool results in the transcript.
 
 Nested calls do not add transcript entries: their results only reach the calling tool, which reports them itself, for example through `onUpdate` and `details`. The session keeps a bounded record of them (name, arguments, status, duration, error; never results) as `nestedCalls` on the calling tool's result message. It is used for compaction file lists and shown in HTML exports. Arguments over 8 KiB per call or 32 KiB per tool result are omitted, at most 256 calls are kept, and `complete: false` marks a record that lost anything.

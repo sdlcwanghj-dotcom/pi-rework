@@ -51,3 +51,15 @@ pi 目前没有 subagent 概念。`ctx.executeTool()` 让一个工具调用另�
 - 只读子 agent 直接看父工作区，还是看快照？
 - 子会话是单独的 JSONL 文件，还是父会话树中的条目？
 - 能让父任务避免重读一切的最小结构化结果是什么？
+
+## 状态（2026-12-19）
+
+只读版本已实现，入口为 `createDelegateExtension()` 注册的 `task` 工具。默认不激活；通过 `--tools task`、`defaultTools` 中的 `task`，或 `setActiveTools()` 启用。
+
+- 每个子任务使用独立的 `Agent` 上下文，不创建子 `SessionManager`，因而不写独立 JSONL。trace 使用父会话 id；结果在父工具结果的 `details.tasks`，子调用在 `nestedCalls`，用量作为 `subagent` 条目写入父会话。
+- 子工具严格限制为 `read`、`grep`、`find`、`ls`。显式路径和搜索根都受声明 scope 限制，symlink 会解析后检查，不能越界。
+- 默认预算为 60,000 tokens、20 次工具调用、60 秒；单次调用最多 4 个任务，跨调用共享 2 个并发槽位。请求只能降低预算。
+- 所有子调用经 `ctx.runWithParent()` 进入父会话的统一执行钩子，继承父策略、审批和 `tool_policy_decision`；没有独立放行路径。
+- 父取消返回 `cancelled` 并保留部分回答；预算耗尽返回 `partial`；超时或预算停止后父会话可继续正常使用。
+- 系统提示写在 `guidance.ts` 的 `<delegation>` 段，列出三种委托条件和四个不委托反例，并说明结果需要二次验证。
+- 评测测试覆盖开启/关闭委托的对比、反例提示、三类预算、并发、取消、超时恢复，以及 `completed`、`partial`、`cancelled` 结果的序列化。
