@@ -6,13 +6,32 @@ Files, comments, instructions, command output, and model responses can steer the
 
 Safety comes from limiting the files, credentials, processes, and network services Pi can access and affect if a generated action is wrong or hostile. Watching the transcript, using project trust, and reviewing changes do not create a security boundary.
 
+## Default tool policy and local shell sandbox
+
+Pi applies a deterministic policy to every tool call the model initiates, including calls another tool makes through `ctx.executeTool()` and calls made by an agent a tool starts. The policy does not ask a model to judge a command and it does not trust tool annotations. By default it:
+
+- allows reads and writes under the working folder;
+- confirms paths outside the working folder, network access, dependency installs, credential files and credential environment variables, `sudo`, permission changes, deletes, destructive Git operations, and unknown MCP or custom tools;
+- confirms a shell command whose real intent it cannot determine, such as one hidden in a script, interpreter, substitution, `awk`, `xargs`, or `find -exec`.
+
+An interactive confirmation offers one call, a saved rule, or deny. Saved rules are stored at session, project, or global scope and can be listed or revoked with `/approvals`. A saved rule is limited to its policy rule, tool, and target: a path prefix, a shell command's first word, or a host and its subdomains. `outside.workspace`, `network`, and `delete` rules require a target. Project rules load and can be written only when the project is trusted.
+
+In print, JSON, and other non-interactive runs, a call that needs confirmation is denied unless the host supplied a policy that allows it.
+
+On Linux, when `bwrap` is installed and can start, local shell tools run with the host read-only, the workspace writable, a private `/tmp`, credential directories masked, and no network. On macOS, `sandbox-exec` limits writes to the workspace and temporary folders, hides credential directories, and denies network access. An approved network call removes that network restriction for the duration of the shell call; approval does not create a host allowlist, so the command can reach any destination reachable from the sandbox. An approved outside path is made writable through its nearest existing ancestor, so a new file can be created.
+
+Windows and platforms without a usable OS sandbox report a startup warning and fall back to policy-only execution. That fallback is not a real process or filesystem boundary.
+
+The policy constrains calls issued by the model and agents it starts. Extensions still execute inside the Pi process, and `!` commands run by the user are not permission prompts. When an OS sandbox is active it covers the built-in local shell tools, not extension tools or the Pi process itself.
+
 ## Choose how to run Pi
 
 Different ways of running Pi place different limits on what generated commands can access:
 
 | How Pi runs | What remains protected |
 |---|---|
-| Directly, with the permissions of its operating-system user | Anything that user cannot access. A dedicated user account can narrow those permissions, but Pi still shares the operating system and network with other users. |
+| Directly, with the permissions of its operating-system user and the built-in shell sandbox | The default policy and, on Linux or macOS, an OS sandbox around local shell tools. This is not a boundary around Pi, extensions, or unsupported platforms. |
+| Directly, with the permissions of its operating-system user and no usable OS sandbox | Anything that user cannot access. A dedicated user account can narrow those permissions, but Pi still shares the operating system and network with other users. |
 | Entirely inside a container, virtual machine, or sandbox | Host files and processes that you do not expose to the environment. Credentials and network services remain accessible if you make them available inside it. This is usually the strongest practical option. |
 | Outside the isolated environment, with only its built-in tools running inside | Host resources are protected from actions performed through those tools. Pi itself and other extensions remain outside the boundary, so this is a narrower form of isolation. |
 
@@ -96,4 +115,4 @@ These practices do not replace isolation, but they reduce exposure or make recov
 
 Follow the repository [Security Policy](https://github.com/earendil-works/pi/blob/main/SECURITY.md). Do not open a public issue for a security-sensitive report.
 
-Expected local-agent behavior, prompt injection from untrusted content, lack of a built-in sandbox, and behavior from user-installed extensions or skills are generally outside the security boundary unless the report demonstrates a privilege-boundary bypass or access that the local user did not already have.
+Expected local-agent behavior, prompt injection from untrusted content, policy-only platforms that clearly reported no OS sandbox, and behavior from user-installed extensions or skills are generally outside the security boundary unless the report demonstrates a privilege-boundary bypass or access that the local user did not already have.

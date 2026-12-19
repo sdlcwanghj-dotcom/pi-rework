@@ -389,6 +389,57 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("approval rules", () => {
+		it("keeps project and global rules in their own settings files and matches by field", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.addApprovalRule("global", { rule: "network" });
+			manager.addApprovalRule("project", { rule: "delete", toolName: "bash" });
+			manager.addApprovalRule("global", { rule: "network" });
+			await manager.flush();
+
+			expect(manager.getGlobalApprovalRules()).toEqual([{ rule: "network" }]);
+			expect(manager.getProjectApprovalRules()).toEqual([{ rule: "delete", toolName: "bash" }]);
+			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).approvalRules).toEqual([
+				{ rule: "network" },
+			]);
+			expect(JSON.parse(readFileSync(join(projectDir, ".pi", "settings.json"), "utf-8")).approvalRules).toEqual([
+				{ rule: "delete", toolName: "bash" },
+			]);
+
+			expect(manager.removeApprovalRule("project", { rule: "delete", toolName: "bash" })).toBe(true);
+			expect(manager.removeApprovalRule("project", { rule: "delete", toolName: "bash" })).toBe(false);
+			await manager.flush();
+			expect(manager.getProjectApprovalRules()).toEqual([]);
+		});
+
+		it("refuses a project rule while the project is untrusted", () => {
+			const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
+			expect(() => manager.addApprovalRule("project", { rule: "delete" })).toThrow(
+				"Project is not trusted; refusing to write project settings",
+			);
+			expect(manager.getProjectApprovalRules()).toEqual([]);
+		});
+
+		it("keeps a rule's path and host targets across a settings write, and drops an untrusted project's loaded rules", async () => {
+			writeFileSync(
+				join(projectDir, ".pi", "settings.json"),
+				JSON.stringify({
+					approvalRules: [
+						{ rule: "outside.workspace", toolName: "bash", target: { path: "/srv/build" } },
+						{ rule: "network", toolName: "bash", target: { host: "example.com" } },
+					],
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
+			expect(manager.getProjectApprovalRules()).toEqual([]);
+			manager.addApprovalRule("global", { rule: "network", toolName: "bash", target: { command: "curl" } });
+			await manager.flush();
+			expect(manager.getGlobalApprovalRules()).toEqual([
+				{ rule: "network", toolName: "bash", target: { command: "curl" } },
+			]);
+		});
+	});
+
 	describe("project settings directory creation", () => {
 		it("should not create .pi folder when only reading project settings", () => {
 			// Create agent dir with global settings, but NO .pi folder in project

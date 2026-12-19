@@ -76,6 +76,7 @@ import {
 } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
+import { formatApprovalRule } from "../../core/approval-rules.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -3536,6 +3537,11 @@ export class InteractiveMode {
 			}
 			if (text === "/trust") {
 				this.showTrustSelector();
+				this.editor.setText("");
+				return;
+			}
+			if (text === "/approvals" || text.startsWith("/approvals ")) {
+				this.handleApprovalsCommand(text.slice("/approvals".length).trim());
 				this.editor.setText("");
 				return;
 			}
@@ -7152,6 +7158,54 @@ export class InteractiveMode {
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ThemedText(renderInfo, 1, 0));
+		this.ui.requestRender();
+	}
+
+	/** List saved approval rules, or remove one with `revoke <scope> <target>`. */
+	private handleApprovalsCommand(argument: string): void {
+		const lines: string[] = [];
+		if (argument.startsWith("revoke ")) {
+			const revoke = argument.slice("revoke ".length).trim();
+			const separator = revoke.search(/\s/);
+			const scope = separator === -1 ? revoke : revoke.slice(0, separator);
+			const targetText = separator === -1 ? undefined : revoke.slice(separator).trim() || undefined;
+			const target =
+				targetText === undefined
+					? undefined
+					: this.session.listApprovalRules().find((rule) => formatApprovalRule(rule) === targetText);
+			if (
+				(scope !== "session" && scope !== "project" && scope !== "global") ||
+				targetText === undefined ||
+				target === undefined
+			) {
+				this.showWarning("Usage: /approvals revoke <session|project|global> <target as listed>");
+				return;
+			}
+			if (scope === "project" && !this.settingsManager.isProjectTrusted()) {
+				this.showWarning("The project is not trusted; project approval rules are not loaded.");
+				return;
+			}
+			const removed = this.session.revokeApprovalRule(target, scope);
+			lines.push(removed ? `Revoked ${scope} rule ${targetText}.` : "No matching rule.");
+		} else if (argument !== "") {
+			this.showWarning("Usage: /approvals [revoke <session|project|global> <target as listed>]");
+			return;
+		}
+
+		const rules = this.session.listApprovalRules();
+		if (rules.length === 0) {
+			lines.push("No saved approval rules.");
+		} else {
+			lines.push("Saved approval rules:");
+			for (const scope of ["session", "project", "global"] as const) {
+				const scoped = rules.filter((rule) => rule.scope === scope);
+				if (scoped.length === 0) continue;
+				lines.push(`\n${scope}:`);
+				for (const rule of scoped) lines.push(`  ${formatApprovalRule(rule)}`);
+			}
+		}
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", lines.join("\n")), 1, 0));
 		this.ui.requestRender();
 	}
 

@@ -231,6 +231,18 @@ const SkillsInputSchema = Type.Union(
 	{ description: "Local skill file paths or directories." },
 );
 
+const ApprovalTargetSchema = Type.Object({
+	path: Type.Optional(Type.String({ description: "Absolute path prefix; covers that path and its descendants." })),
+	command: Type.Optional(Type.String({ description: "First word of the command, such as rm or git." })),
+	host: Type.Optional(Type.String({ description: "Host or domain; also covers its subdomains." })),
+});
+
+const ApprovalRuleSchema = Type.Object({
+	rule: Type.String({ description: "Stable policy rule name, such as delete or outside.workspace." }),
+	toolName: Type.Optional(Type.String({ description: "Limit the rule to one tool; omitted matches every tool." })),
+	target: Type.Optional(ApprovalTargetSchema),
+});
+
 export const SettingsSchema = Type.Object(
 	{
 		$schema: Type.Optional(Type.String({ description: "JSON Schema reference." })),
@@ -365,6 +377,12 @@ export const SettingsSchema = Type.Object(
 			Type.Array(Type.String(), {
 				description:
 					"Initial tool selection. Plain names replace the inherited selection; +name and -name entries add or remove tools.",
+			}),
+		),
+		approvalRules: Type.Optional(
+			Type.Array(ApprovalRuleSchema, {
+				description:
+					"Rules the user approved to skip confirmation, limited to their target. Project and global files hold their own lists.",
 			}),
 		),
 		doubleEscapeAction: Type.Optional(
@@ -507,6 +525,7 @@ export interface WarningSettings extends Static<typeof WarningSettingsSchema> {}
 export interface NoticeSettings extends Static<typeof NoticeSettingsSchema> {}
 export type CodemodeMode = Static<typeof CodemodeModeSchema>;
 export interface CodemodeSettings extends Static<typeof CodemodeSettingsSchema> {}
+export interface ApprovalRuleSetting extends Static<typeof ApprovalRuleSchema> {}
 export type DefaultProjectTrust = NonNullable<SettingsInput["defaultProjectTrust"]>;
 export type QuietStartup = NonNullable<SettingsInput["quietStartup"]>;
 export type TransportSetting = NonNullable<SettingsInput["transport"]>;

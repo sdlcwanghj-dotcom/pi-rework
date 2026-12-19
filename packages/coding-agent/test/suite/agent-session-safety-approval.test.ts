@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import type { ExtensionToolContext, ToolPolicy } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
+import type { ToolExecutionPermit, ToolSandbox } from "../../src/core/tool-sandbox.ts";
 import { createHarness, createTestUiContext, getAssistantTexts, type Harness } from "./harness.ts";
 
 function echoTool(): AgentTool {
@@ -60,9 +61,9 @@ function decisions(harness: Harness): Extract<AgentSessionEvent, { type: "tool_p
 	return harness.eventsOfType("tool_policy_decision");
 }
 
-async function runEcho(harness: Harness): Promise<void> {
+async function runEcho(harness: Harness, text = "hi"): Promise<void> {
 	harness.setResponses([
-		fauxAssistantMessage([fauxToolCall("echo", { text: "hi" })], { stopReason: "toolUse" }),
+		fauxAssistantMessage([fauxToolCall("echo", { text })], { stopReason: "toolUse" }),
 		fauxAssistantMessage("done"),
 	]);
 	await harness.session.prompt("go");
@@ -83,7 +84,16 @@ describe("AgentSession safety approval interface", () => {
 		await runEcho(harness);
 
 		expect(resultText(lastResult(harness))).toBe("hi");
-		expect(toolPolicy.queries).toEqual([{ toolName: "echo", source: "model", capabilities: [], paths: [] }]);
+		expect(toolPolicy.queries).toEqual([
+			{
+				toolName: "echo",
+				source: "model",
+				toolCallId: expect.any(String),
+				input: { text: "hi" },
+				capabilities: [],
+				paths: [],
+			},
+		]);
 		expect(decisions(harness)).toEqual([
 			{
 				type: "tool_policy_decision",
@@ -136,8 +146,18 @@ describe("AgentSession safety approval interface", () => {
 		expect(resultText(lastResult(harness))).toContain("needs approval");
 		expect(resultText(lastResult(harness))).toContain("denied by default");
 		expect(decisions(harness)).toMatchObject([
-			{ decision: "deny", rule: "non-interactive", reason: expect.stringContaining("needs approval") },
+			{
+				decision: "deny",
+				rule: "non-interactive",
+				reason: expect.stringContaining("needs approval"),
+				inputSummary: expect.stringContaining("hi"),
+			},
 		]);
+		expect(
+			harness.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom" && entry.customType === "tool_policy_decision"),
+		).toMatchObject([{ data: { decision: "deny", rule: "non-interactive" } }]);
 	});
 
 	it.each([
@@ -167,8 +187,57 @@ describe("AgentSession safety approval interface", () => {
 		if (text) expect(resultText(result)).toBe(text);
 		expect(prompts).toHaveLength(1);
 		expect(prompts[0]).toContain("needs approval");
-		expect(prompts[0]).toContain('"text": "hi"');
+		expect(prompts[0]).toContain('"text":"hi"');
 		expect(decisions(harness)).toMatchObject([{ decision, rule: choice === "Allow once" ? "danger" : "human" }]);
+	});
+
+	it.each([
+		["Session", "session"],
+		["Project", "project"],
+		["Global", "global"],
+	] as const)("keeps an always-allowed rule only for matching calls in the %s scope", async (choice, scope) => {
+		const queries: { rule: string }[] = [];
+		const toolPolicy = policy(({ toolName, input }) => {
+			if (toolName === "echo") {
+				const rule = input?.text === "hi" ? "danger" : "other";
+				queries.push({ rule });
+				return { decision: "confirm", reason: "needs approval", rule };
+			}
+			return { decision: "allow", reason: "test" };
+		});
+		const harness = await createHarness({ tools: [echoTool()], toolPolicy });
+		harnesses.push(harness);
+		const selections: string[] = [];
+		let calls = 0;
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				select: async (title) => {
+					selections.push(title);
+					if (title.startsWith("Save this approval rule")) return choice;
+					if (!title.includes("needs approval")) return "Deny";
+					const prompt = title.slice(0, title.indexOf("\n\nTool:"));
+					return calls >= 3 && prompt.includes("other") ? "Deny" : "Always allow this rule";
+				},
+			}),
+		});
+
+		for (const text of ["hi", "hi", "other", "other"]) {
+			calls++;
+			await runEcho(harness, text);
+		}
+
+		expect(selections.join("\n---\n")).toMatch(/danger/);
+		expect(harness.session.listApprovalRules()).toEqual([
+			{ rule: "danger", toolName: "echo", scope },
+			{ rule: "other", toolName: "echo", scope },
+		]);
+		expect(decisions(harness).map(({ decision, rule }) => [decision, rule])).toEqual([
+			["allow", "danger"],
+			["allow", "danger"],
+			["allow", "other"],
+			["allow", "other"],
+		]);
 	});
 
 	it("lets a tool_call handler deny an allowed call", async () => {
@@ -650,5 +719,153 @@ describe("AgentSession safety approval interface", () => {
 
 		expect(harness.getPendingResponseCount()).toBe(1);
 		expect(getAssistantTexts(harness)).not.toContain("should not run");
+	});
+
+	it("does not let an always-allowed rule with a path target cover another path", async () => {
+		const toolPolicy = policy(({ input }) => ({
+			decision: "confirm",
+			reason: "needs approval",
+			rule: "outside.workspace",
+			target: { path: input?.text === "a" ? "/srv/a" : "/srv/b" },
+		}));
+		const harness = await createHarness({ tools: [echoTool()], toolPolicy });
+		harnesses.push(harness);
+		let confirmations = 0;
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				select: async (title) => {
+					if (title.startsWith("Save this approval rule")) return "Session";
+					if (!title.includes("needs approval")) return "Deny";
+					confirmations++;
+					return confirmations === 1 ? "Always allow this rule" : "Deny";
+				},
+			}),
+		});
+
+		await runEcho(harness, "a");
+		await runEcho(harness, "b");
+
+		expect(harness.session.listApprovalRules()).toEqual([
+			{ rule: "outside.workspace", toolName: "echo", target: { path: "/srv/a" }, scope: "session" },
+		]);
+		expect(decisions(harness).map(({ decision, rule }) => [decision, rule])).toEqual([
+			["allow", "outside.workspace"],
+			["deny", "human"],
+		]);
+	});
+
+	it("passes the network permit from an approved rule to the sandbox and clears it after the call", async () => {
+		const permits: (ToolExecutionPermit | undefined)[] = [];
+		const toolSandbox: ToolSandbox = {
+			mode: "bwrap",
+			wrapShell: (_shell, _command, _cwd, _env, permit) => {
+				permits.push(permit);
+				return { command: process.execPath, args: ["-e", "process.stdout.write('sandboxed')"] };
+			},
+		};
+		const harness = await createHarness({
+			initialActiveToolNames: ["bash"],
+			useDefaultToolPolicy: true,
+			toolSandbox,
+		});
+		harnesses.push(harness);
+		harness.session.addApprovalRule(
+			{ rule: "network", toolName: "bash", target: { host: "api.example.com" } },
+			"session",
+		);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "curl https://api.example.com/data" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "ls" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(permits).toEqual([{ allowNetwork: true }, undefined]);
+		expect(decisions(harness).map(({ decision, rule, approval }) => [decision, rule, approval?.kind])).toEqual([
+			["allow", "network", "rule"],
+			["allow", "workspace.read", undefined],
+		]);
+	});
+
+	it("passes an approved outside-workspace path to the sandbox for that call only", async () => {
+		const permits: (ToolExecutionPermit | undefined)[] = [];
+		const toolSandbox: ToolSandbox = {
+			mode: "bwrap",
+			wrapShell: (_shell, _command, _cwd, _env, permit) => {
+				permits.push(permit);
+				return { command: process.execPath, args: ["-e", "process.stdout.write('sandboxed')"] };
+			},
+		};
+		const harness = await createHarness({
+			initialActiveToolNames: ["bash"],
+			useDefaultToolPolicy: true,
+			toolSandbox,
+		});
+		harnesses.push(harness);
+		harness.session.addApprovalRule(
+			{ rule: "outside.workspace", toolName: "bash", target: { path: "/etc/hosts" } },
+			"session",
+		);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "cat /etc/hosts" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "ls" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(permits).toEqual([{ outsideWorkspace: ["/etc/hosts"] }, undefined]);
+		expect(decisions(harness).map(({ decision, rule, approval }) => [decision, rule, approval?.kind])).toEqual([
+			["allow", "outside.workspace", "rule"],
+			["allow", "workspace.read", undefined],
+		]);
+	});
+
+	it("does not offer an always-allowed rule for a sensitive rule without a target", async () => {
+		const harness = await createHarness({
+			tools: [echoTool()],
+			toolPolicy: policy(() => ({ decision: "confirm", reason: "needs approval", rule: "network" })),
+		});
+		harnesses.push(harness);
+		let offered: string[] = [];
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				select: async (_title, options) => {
+					offered = options;
+					return "Allow once";
+				},
+			}),
+		});
+
+		await runEcho(harness);
+
+		expect(offered).toEqual(["Allow once", "Deny"]);
+		expect(harness.session.listApprovalRules()).toEqual([]);
+		expect(decisions(harness)).toMatchObject([{ decision: "allow", rule: "network", approval: { kind: "once" } }]);
+	});
+
+	it("denies a high-risk default-policy call in a non-interactive run", async () => {
+		const harness = await createHarness({
+			initialActiveToolNames: ["bash"],
+			useDefaultToolPolicy: true,
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "curl https://example.com" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("go");
+
+		expect(lastResult(harness).isError).toBe(true);
+		expect(resultText(lastResult(harness))).toContain("non-interactive run; denied by default");
+		expect(decisions(harness)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
 	});
 });

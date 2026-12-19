@@ -3,7 +3,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
-import type { SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+import type { SessionStartEvent, ToolDefinition, ToolPolicy, ToolPolicyAccessor } from "./extensions/index.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import {
 	DefaultResourceLoader,
@@ -14,6 +14,7 @@ import {
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./sdk.ts";
 import type { SessionManager } from "./session-manager.ts";
 import { SettingsManager } from "./settings-manager.ts";
+import { createToolSandbox, type ToolSandbox } from "./tool-sandbox.ts";
 
 /**
  * Non-fatal issues collected while creating services or sessions.
@@ -62,6 +63,8 @@ export interface CreateAgentSessionFromServicesOptions {
 	excludeTools?: CreateAgentSessionOptions["excludeTools"];
 	noTools?: CreateAgentSessionOptions["noTools"];
 	customTools?: ToolDefinition[];
+	toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	toolSandbox?: ToolSandbox;
 }
 
 /**
@@ -76,6 +79,8 @@ export interface AgentSessionServices {
 	modelRuntime: ModelRuntime;
 	settingsManager: SettingsManager;
 	resourceLoader: ResourceLoader;
+	/** The OS sandbox selected with this cwd, or undefined when only the tool policy applies. */
+	toolSandbox?: ToolSandbox;
 	diagnostics: AgentSessionRuntimeDiagnostic[];
 }
 
@@ -199,6 +204,8 @@ export async function createAgentSessionServices(
 		diagnostics.push({ type: "warning", message: `models.json error: ${modelsJsonError}` });
 	}
 	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
+	const sandbox = createToolSandbox();
+	diagnostics.push(sandbox.diagnostic);
 
 	return {
 		cwd,
@@ -206,6 +213,7 @@ export async function createAgentSessionServices(
 		modelRuntime,
 		settingsManager,
 		resourceLoader,
+		...(sandbox.sandbox ? { toolSandbox: sandbox.sandbox } : {}),
 		diagnostics,
 	};
 }
@@ -220,6 +228,7 @@ export async function createAgentSessionServices(
 export async function createAgentSessionFromServices(
 	options: CreateAgentSessionFromServicesOptions,
 ): Promise<CreateAgentSessionResult> {
+	const toolSandbox = options.toolSandbox ?? options.services.toolSandbox;
 	return createAgentSession({
 		cwd: options.services.cwd,
 		agentDir: options.services.agentDir,
@@ -234,6 +243,9 @@ export async function createAgentSessionFromServices(
 		excludeTools: options.excludeTools,
 		noTools: options.noTools,
 		customTools: options.customTools,
+		toolPolicy: options.toolPolicy,
+		// The services already chose and reported this cwd's sandbox; a second probe would be redundant.
+		...(toolSandbox ? { toolSandbox, reportToolSandbox: false } : { reportToolSandbox: false }),
 		sessionStartEvent: options.sessionStartEvent,
 	});
 }

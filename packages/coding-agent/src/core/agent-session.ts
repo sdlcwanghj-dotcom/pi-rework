@@ -62,6 +62,16 @@ import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+import {
+	addUniqueApprovalRule,
+	approvalRuleMatches,
+	approvalRuleRequiresTarget,
+	describeApprovalTarget,
+	removeApprovalRule,
+	type ScopedToolApprovalRule,
+	type ToolApprovalRule,
+	type ToolApprovalScope,
+} from "./approval-rules.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -104,6 +114,7 @@ import {
 	type SessionCompactFailedEvent,
 	type SessionStartEvent,
 	type ShutdownHandler,
+	type ToolApprovalTarget,
 	type ToolCallEventResult,
 	type ToolCallOrigin,
 	type ToolCallParent,
@@ -158,6 +169,7 @@ import {
 	type SystemPromptModel,
 } from "./system-prompt.ts";
 import { createDefaultToolPolicy } from "./tool-policy.ts";
+import type { ToolExecutionPermit, ToolSandbox } from "./tool-sandbox.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { resolveToCwd } from "./tools/path-utils.ts";
@@ -294,7 +306,14 @@ export type AgentSessionEvent =
 			decision: ToolPolicyDecision["decision"];
 			reason: string;
 			rule?: string;
+			/** The call's arguments, redacted and truncated, when a person was asked or a saved rule decided it. */
+			inputSummary?: string;
+			/** How a confirmation was answered: once, by a saved rule, or denied. */
+			approval?: ToolDecisionApproval;
 	  };
+
+/** How a confirmation of a tool call was answered. */
+export type ToolDecisionApproval = { kind: "once" } | { kind: "rule"; scope?: ToolApprovalScope } | { kind: "denied" };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -307,6 +326,22 @@ function withoutDeletedHeaders(headers: ProviderHeaders | undefined): Record<str
 	return headers
 		? Object.fromEntries(Object.entries(headers).filter((entry): entry is [string, string] => entry[1] !== null))
 		: undefined;
+}
+
+const SECRET_TEXT = /\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[abp]-[A-Za-z0-9-]{8,})\b/g;
+
+/** The call's input as one redacted, truncated line for an approval prompt and the run record. */
+function summarizeToolInput(toolName: string, input: Record<string, unknown>): string {
+	const command = input.command;
+	const raw = toolName === "bash" || toolName === "powershell" ? String(command ?? "") : JSON.stringify(input);
+	const redacted = raw
+		.replace(SECRET_TEXT, "[redacted]")
+		.replace(
+			/([A-Za-z0-9_]*(?:token|secret|password|api[_-]?key|credential|authorization)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi,
+			"$1$2[redacted]",
+		);
+	const line = redacted.replace(/\s+/g, " ").trim();
+	return line.length > 240 ? `${line.slice(0, 237)}...` : line;
 }
 
 export interface AgentSessionConfig {
@@ -363,6 +398,8 @@ export interface AgentSessionConfig {
 	 * a tool starts read it from the parent session, so a subagent inherits the policy.
 	 */
 	toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	/** OS sandbox for local shell commands. Without one, shell commands run with Pi's permissions. */
+	toolSandbox?: ToolSandbox;
 }
 
 export interface ExtensionBindings {
@@ -567,6 +604,14 @@ export class AgentSession {
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
 	private _toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	/** OS sandbox for local shell tools; `createAgentSession()` passes one and reports its diagnostic. */
+	private _toolSandbox?: ToolSandbox;
+	/** What the policy allowed each running shell call to do beyond the sandbox default, by call id. */
+	private readonly _executionPermits = new Map<string, ToolExecutionPermit>();
+	/** Rules the user chose to trust for this session only, alongside the project and global settings lists. */
+	private _sessionApprovalRules: ToolApprovalRule[] = [];
+	/** How the confirmation just answered by `_askToolDecision` ended, for the trace and run record. */
+	private _lastApproval: ToolDecisionApproval | undefined;
 	/** The default policy, built once; it is stateless after construction. */
 	private _defaultToolPolicy?: ToolPolicy;
 	/** Source of each tool call in flight, so calls of a child agent report `agent` and its nested calls inherit it. */
@@ -630,6 +675,7 @@ export class AgentSession {
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 		this._toolPolicy = config.toolPolicy;
+		this._toolSandbox = config.toolSandbox;
 
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
@@ -988,6 +1034,48 @@ export class AgentSession {
 		return this._defaultToolPolicy;
 	}
 
+	/** Every saved approval rule, with its scope, from the most to the least specific. */
+	listApprovalRules(): ScopedToolApprovalRule[] {
+		return [
+			...this._sessionApprovalRules.map((rule) => ({ ...rule, scope: "session" as const })),
+			...this.settingsManager.getProjectApprovalRules().map((rule) => ({ ...rule, scope: "project" as const })),
+			...this.settingsManager.getGlobalApprovalRules().map((rule) => ({ ...rule, scope: "global" as const })),
+		];
+	}
+
+	/** Save a rule after the user chose "always allow" for a call's policy rule. */
+	addApprovalRule(rule: ToolApprovalRule, scope: ToolApprovalScope): void {
+		if (scope === "session") {
+			this._sessionApprovalRules = addUniqueApprovalRule(this._sessionApprovalRules, rule);
+			return;
+		}
+		this.settingsManager.addApprovalRule(scope, rule);
+	}
+
+	/** Remove a rule from one scope and report whether it was there. */
+	revokeApprovalRule(rule: ToolApprovalRule, scope: ToolApprovalScope): boolean {
+		if (scope === "session") {
+			const before = this._sessionApprovalRules;
+			const after = removeApprovalRule(before, rule);
+			this._sessionApprovalRules = after;
+			return after.length !== before.length;
+		}
+		return this.settingsManager.removeApprovalRule(scope, rule);
+	}
+
+	/** The scope of the first saved rule that trusts `policyRule` for `toolName`, most specific first. */
+	private _matchingApprovalRule(
+		toolName: string,
+		policyRule: string | undefined,
+		target: ToolApprovalTarget | undefined,
+	): ToolApprovalScope | undefined {
+		if (policyRule === undefined) return undefined;
+		for (const saved of this.listApprovalRules()) {
+			if (approvalRuleMatches(saved, toolName, policyRule, target)) return saved.scope;
+		}
+		return undefined;
+	}
+
 	/** Declared capabilities for Pi's own tools. An extension tool declares none, so its calls are decided as unknown. */
 	private _toolCapabilities(toolName: string): readonly ToolCapability[] {
 		switch (toolName) {
@@ -1139,9 +1227,28 @@ export class AgentSession {
 			decision = strongDecision(decision, hookDecision);
 		}
 
+		let approval: ToolDecisionApproval | undefined;
 		if (decision.decision === "confirm") {
 			const policyDecision = decision;
-			decision = await this._confirmToolDecision(tool, input, decision.reason);
+			const savedScope = this._matchingApprovalRule(toolName, policyDecision.rule, policyDecision.target);
+			if (savedScope !== undefined) {
+				approval = { kind: "rule", scope: savedScope };
+				decision = {
+					decision: "allow",
+					reason: `${decision.reason} (approved by a saved ${savedScope} rule)`,
+					...(policyDecision.rule ? { rule: policyDecision.rule } : {}),
+					...(policyDecision.target ? { target: policyDecision.target } : {}),
+				};
+			} else {
+				decision = await this._confirmToolDecision(
+					tool,
+					input,
+					decision.reason,
+					policyDecision.rule,
+					policyDecision.target,
+				);
+				approval = this._takeLastApproval();
+			}
 			if (decision.decision === "allow") {
 				decision = { ...decision, ...(policyDecision.rule ? { rule: policyDecision.rule } : {}) };
 			}
@@ -1173,7 +1280,8 @@ export class AgentSession {
 				};
 			}
 		}
-		this._recordToolDecision(toolCallId, toolName, scope, decision);
+		this._recordExecutionPermit(toolCallId, toolName, decision);
+		this._recordToolDecision(toolCallId, toolName, scope, decision, approval, input);
 		return decision;
 	}
 
@@ -1183,8 +1291,10 @@ export class AgentSession {
 		toolName: string,
 		scope: { source: ToolCallSource; agentId?: string },
 		decision: ToolPolicyDecision,
+		approval: ToolDecisionApproval | undefined,
+		input: Record<string, unknown>,
 	): void {
-		this._emit({
+		const event: Extract<AgentSessionEvent, { type: "tool_policy_decision" }> = {
 			type: "tool_policy_decision",
 			toolCallId,
 			toolName,
@@ -1193,7 +1303,43 @@ export class AgentSession {
 			decision: decision.decision,
 			reason: decision.reason,
 			...(decision.rule ? { rule: decision.rule } : {}),
+			...(approval ? { approval } : {}),
+			...(approval || decision.rule === "non-interactive"
+				? { inputSummary: summarizeToolInput(toolName, input) }
+				: {}),
+		};
+		this._emit(event);
+		this.sessionManager.appendCustomEntry("tool_policy_decision", {
+			toolCallId,
+			toolName,
+			source: scope.source,
+			...(scope.agentId ? { agentId: scope.agentId } : {}),
+			decision: decision.decision,
+			reason: decision.reason,
+			...(decision.rule ? { rule: decision.rule } : {}),
+			...(approval ? { approval } : {}),
+			inputSummary: summarizeToolInput(toolName, input),
 		});
+	}
+
+	/**
+	 * Keep what this shell call may do beyond the sandbox default, under its id. The decision's
+	 * target and reason come from the same rule; no tool argument can add a permission. Consumed
+	 * and removed when the call's tool_result arrives, so a later call cannot reuse it.
+	 */
+	private _recordExecutionPermit(toolCallId: string, toolName: string, decision: ToolPolicyDecision): void {
+		if (decision.decision !== "allow" || (toolName !== "bash" && toolName !== "powershell")) return;
+		const rule = decision.rule;
+		const target = decision.target;
+		const permit: ToolExecutionPermit = {
+			...(rule === "network" || rule === "dependency.install" ? { allowNetwork: true } : {}),
+			...(target?.path !== undefined && (rule === "outside.workspace" || rule === "delete")
+				? { outsideWorkspace: [target.path] }
+				: {}),
+		};
+		if (permit.allowNetwork === true || permit.outsideWorkspace !== undefined) {
+			this._executionPermits.set(toolCallId, permit);
+		}
 	}
 
 	/**
@@ -1204,19 +1350,22 @@ export class AgentSession {
 		tool: PreToolExecuteEvent["tool"],
 		input: Record<string, unknown>,
 		reason: string,
+		policyRule: string | undefined,
+		target: ToolApprovalTarget | undefined,
 	): Promise<ToolPolicyDecision> {
 		if (!this._extensionUIContext || this._extensionMode === "print" || this._extensionMode === "json") {
+			this._lastApproval = undefined;
 			return {
 				decision: "deny",
 				reason: `${reason} (non-interactive run; denied by default)`,
 				rule: "non-interactive",
 			};
 		}
-		if (this._toolCallsSequential) return this._askToolDecision(tool.name, input, reason);
+		if (this._toolCallsSequential) return this._askToolDecision(tool.name, input, reason, policyRule, target);
 		const generation = this._confirmGeneration;
 		this.agent.toolExecution = "sequential";
 		try {
-			return await this._askToolDecision(tool.name, input, reason);
+			return await this._askToolDecision(tool.name, input, reason, policyRule, target);
 		} finally {
 			if (generation === this._confirmGeneration) this.agent.toolExecution = "parallel";
 			this._confirmGeneration++;
@@ -1227,14 +1376,73 @@ export class AgentSession {
 		toolName: string,
 		input: Record<string, unknown>,
 		reason: string,
+		policyRule: string | undefined,
+		target: ToolApprovalTarget | undefined,
 	): Promise<ToolPolicyDecision> {
+		this._lastApproval = undefined;
+		const canSaveRule = policyRule !== undefined && (target !== undefined || !approvalRuleRequiresTarget(policyRule));
+		const options = canSaveRule ? ["Allow once", "Always allow this rule", "Deny"] : ["Allow once", "Deny"];
+		const targetLine = target === undefined ? "" : `\nMatch: ${describeApprovalTarget(target)}`;
 		const choice = await this._extensionUIContext?.select(
-			`${reason}\n\nTool: ${toolName}\n${JSON.stringify(input, null, 2)}`,
-			["Allow once", "Deny"],
+			`${reason}\n\nTool: ${toolName}\nRule: ${policyRule ?? "none"}${targetLine}\n${summarizeToolInput(toolName, input)}`,
+			options,
 			{ blockedKind: "permission" },
 		);
-		if (choice === "Allow once") return { decision: "allow", reason: `${reason} (approved once)`, rule: "human" };
+		if (choice === "Always allow this rule" && policyRule !== undefined && canSaveRule) {
+			const scope = await this._chooseApprovalScope();
+			if (scope !== undefined) {
+				this.addApprovalRule({ rule: policyRule, toolName, ...(target ? { target } : {}) }, scope);
+				this._lastApproval = { kind: "rule", scope };
+				return {
+					decision: "allow",
+					reason: `${reason} (always allowed by a ${scope} rule)`,
+					rule: policyRule,
+					...(target ? { target } : {}),
+				};
+			}
+		}
+		if (choice === "Allow once" || choice === "Always allow this rule") {
+			this._lastApproval = { kind: "once" };
+			return {
+				decision: "allow",
+				reason: `${reason} (approved once)`,
+				rule: policyRule,
+				...(target ? { target } : {}),
+			};
+		}
+		this._lastApproval = { kind: "denied" };
 		return { decision: "deny", reason: `${reason} (denied)`, rule: "human" };
+	}
+
+	/** Take and clear how the last confirmation was answered. */
+	private _takeLastApproval(): ToolDecisionApproval | undefined {
+		const approval = this._lastApproval;
+		this._lastApproval = undefined;
+		return approval;
+	}
+
+	/** Ask where a saved rule lives; project is unavailable while the project is untrusted. */
+	private async _chooseApprovalScope(): Promise<ToolApprovalScope | undefined> {
+		if (!this.settingsManager.isProjectTrusted()) {
+			const scope = await this._extensionUIContext?.select(
+				"Save this approval rule for this session or globally?",
+				["Session", "Global"],
+				{ blockedKind: "permission" },
+			);
+			return scope === "Session" ? "session" : scope === "Global" ? "global" : undefined;
+		}
+		const scope = await this._extensionUIContext?.select(
+			"Save this approval rule for:",
+			["Session", "Project", "Global"],
+			{ blockedKind: "permission" },
+		);
+		return scope === "Session"
+			? "session"
+			: scope === "Project"
+				? "project"
+				: scope === "Global"
+					? "global"
+					: undefined;
 	}
 
 	/**
@@ -1246,6 +1454,7 @@ export class AgentSession {
 		parentToolCallId?: string,
 		agentId?: string,
 	): Promise<AfterToolCallResult | undefined> {
+		this._executionPermits.delete(toolCall.id);
 		// A child agent may outlive its call; it keeps its trace entry until its run ends.
 		if (!parentToolCallId) {
 			this._callSources.delete(toolCall.id);
@@ -4349,6 +4558,7 @@ export class AgentSession {
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();
+		const sandbox = this._toolSandbox;
 		const baseToolDefinitions = this._baseToolsOverride
 			? Object.fromEntries(
 					Object.entries(this._baseToolsOverride).map(([name, tool]) => [
@@ -4358,7 +4568,16 @@ export class AgentSession {
 				)
 			: createAllToolDefinitions(this._cwd, {
 					read: { autoResizeImages },
-					bash: { commandPrefix: shellCommandPrefix, shellPath },
+					bash: {
+						commandPrefix: shellCommandPrefix,
+						shellPath,
+						...(sandbox ? { sandbox: { current: () => this._toolSandbox } } : {}),
+						permit: (toolCallId) => this._executionPermits.get(toolCallId),
+					},
+					powershell: {
+						...(sandbox ? { sandbox: { current: () => this._toolSandbox } } : {}),
+						permit: (toolCallId) => this._executionPermits.get(toolCallId),
+					},
 				});
 
 		this._baseToolDefinitions = new Map(
@@ -4582,7 +4801,12 @@ export class AgentSession {
 	async executeBash(
 		command: string,
 		onChunk?: (chunk: string) => void,
-		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
+		options?: {
+			excludeFromContext?: boolean;
+			id?: string;
+			operations?: BashOperations;
+			permit?: (toolCallId: string) => ToolExecutionPermit | undefined;
+		},
 	): Promise<BashResult> {
 		const abortController = new AbortController();
 		this._bashAbortControllers.add(abortController);
@@ -4596,13 +4820,18 @@ export class AgentSession {
 			const result = await executeBashWithOperations(
 				resolvedCommand,
 				this.sessionManager.getCwd(),
-				options?.operations ?? createLocalBashOperations({ shellPath }),
+				options?.operations ??
+					createLocalBashOperations({
+						shellPath,
+						sandbox: { current: () => this._toolSandbox },
+					}),
 				{
 					onChunk: (delta) => {
 						onChunk?.(delta);
 						this._emit({ type: "bash_execution_update", id: options?.id, delta });
 					},
 					signal: abortController.signal,
+					permit: options?.permit?.(options.id ?? ""),
 				},
 			);
 

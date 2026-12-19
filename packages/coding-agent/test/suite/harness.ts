@@ -23,6 +23,7 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import type { ToolSandbox } from "../../src/core/tool-sandbox.ts";
 import type { InlineExtension, ResourceLoader } from "../../src/index.ts";
 import { theme } from "../../src/modes/interactive/theme/theme.ts";
 import {
@@ -118,8 +119,14 @@ export interface HarnessOptions {
 	excludedToolNames?: string[];
 	resourceLoader?: ResourceLoader;
 	extensionFactories?: Array<InlineExtension | CreateTestExtensionsResultInput>;
-	/** Permission policy for tool calls. Default: none, so every call is allowed. */
+	/** Permission policy for tool calls. Default: an allow-all test policy unless `useDefaultToolPolicy` is set. */
 	toolPolicy?: ToolPolicy;
+	/** Use AgentSession's deterministic default policy instead of the harness's allow-all policy. */
+	useDefaultToolPolicy?: boolean;
+	/** Restrict an in-memory settings manager to a trusted or untrusted project. Default: trusted. */
+	projectTrusted?: boolean;
+	/** OS sandbox for local shell calls. Default: none in the harness. */
+	toolSandbox?: ToolSandbox;
 	withConfiguredAuth?: boolean;
 	modelsJson?: Record<string, unknown>;
 	/** Session to continue, for example to test a resume. Default: a new in-memory session. */
@@ -163,7 +170,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
 
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
-	const settingsManager = SettingsManager.inMemory(options.settings);
+	const settingsManager = SettingsManager.inMemory(
+		options.settings,
+		options.projectTrusted === undefined ? {} : { projectTrusted: options.projectTrusted },
+	);
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {
@@ -248,7 +258,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		allowedToolNames: options.allowedToolNames,
 		excludedToolNames: options.excludedToolNames,
 		extensionRunnerRef,
-		toolPolicy: options.toolPolicy,
+		toolPolicy:
+			options.toolPolicy ??
+			(options.useDefaultToolPolicy ? undefined : { query: () => ({ decision: "allow", reason: "test harness" }) }),
+		toolSandbox: options.toolSandbox,
 	});
 
 	const events: AgentSessionEvent[] = [];

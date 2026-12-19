@@ -15,6 +15,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import type { ToolExecutionPermit, ToolSandbox } from "../tool-sandbox.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -95,6 +96,8 @@ export interface BashOperations {
 			signal?: AbortSignal;
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
+			/** Let this call reach the network; set only after the policy approved network use. */
+			permit?: ToolExecutionPermit;
 		},
 	) => Promise<{ exitCode: number | null }>;
 }
@@ -114,9 +117,13 @@ class ShellTimeoutError extends Error {
 }
 
 /** Shared process execution used by the built-in shell tools. */
-export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
+export function createLocalShellOperations(
+	shellName: string,
+	resolveShellConfig: () => ShellConfig,
+	sandbox?: { current(): ToolSandbox | undefined },
+): BashOperations {
 	return {
-		exec: async (command, cwd, { onData, signal, timeout, env }) => {
+		exec: async (command, cwd, { onData, signal, timeout, env, permit }) => {
 			const timeoutMs = resolveTimeoutMs(timeout);
 			if (signal?.aborted) {
 				throw new Error("aborted");
@@ -128,12 +135,16 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				throw new Error(`Working directory does not exist: ${cwd}\nCannot execute ${shellName} commands.`);
 			}
 
+			// The shell config names the transport this machine needs; keep it for the sandbox too.
 			const transport = shellConfig.commandTransport ?? "argv";
+			const shellForSpawn: ShellConfig = { ...shellConfig, commandTransport: transport };
 			const commandFromStdin = transport === "stdin";
 			const shellEnv = env ?? getShellEnv();
+			const activeSandbox = sandbox?.current();
+			const sandboxed = activeSandbox?.wrapShell(shellForSpawn, command, cwd, shellEnv, permit);
 			const child = spawn(
-				shellConfig.shell,
-				transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
+				sandboxed?.command ?? shellConfig.shell,
+				sandboxed ? sandboxed.args : transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
 				{
 					cwd,
 					detached: process.platform !== "win32",
@@ -212,10 +223,14 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * This is useful for extensions that intercept user_bash and still want pi's
  * standard local shell behavior while wrapping or rewriting commands.
  */
-export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
+export function createLocalBashOperations(options?: {
+	shellPath?: string;
+	sandbox?: { current(): ToolSandbox | undefined };
+}): BashOperations {
 	return createLocalShellOperations(
 		"bash",
 		cacheShellConfig(() => getShellConfig(options?.shellPath)),
+		options?.sandbox,
 	);
 }
 
@@ -266,6 +281,10 @@ export interface BashToolOptions {
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/** The session's active OS sandbox, if its platform has one; absent commands run with Pi's own permissions. */
+	sandbox?: { current(): ToolSandbox | undefined };
+	/** The policy permit for this call, looked up by its tool call id; absent means minimum permissions. */
+	permit?: (toolCallId: string) => ToolExecutionPermit | undefined;
 }
 
 export type BashRenderState = {
@@ -289,7 +308,8 @@ export function createShellToolDefinition(
 	config: ShellToolConfig,
 	options?: BashToolOptions,
 ): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
-	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
+	const ops =
+		options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath, sandbox: options?.sandbox });
 	const commandPrefix = options?.commandPrefix;
 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
 	const spawnHook = options?.spawnHook;
@@ -303,7 +323,7 @@ export function createShellToolDefinition(
 		outputSchema: bashOutputSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
-			_toolCallId,
+			toolCallId,
 			{ command, timeout }: { command: string; timeout?: number },
 			signal?: AbortSignal,
 			onUpdate?,
@@ -408,6 +428,7 @@ export function createShellToolDefinition(
 			const startedAt = performance.now();
 
 			try {
+				const permit = options?.permit?.(toolCallId);
 				let exitCode: number | null;
 				try {
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
@@ -415,6 +436,7 @@ export function createShellToolDefinition(
 						signal,
 						timeout,
 						env: spawnContext.env,
+						...(permit ? { permit } : {}),
 					});
 					exitCode = result.exitCode;
 				} catch (err) {

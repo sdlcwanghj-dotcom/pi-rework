@@ -492,6 +492,43 @@
       },
       "description": "Initial tool selection. Plain names replace the inherited selection; +name and -name entries add or remove tools."
     },
+    "approvalRules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "rule"
+        ],
+        "properties": {
+          "rule": {
+            "type": "string",
+            "description": "Stable policy rule name, such as delete or outside.workspace."
+          },
+          "toolName": {
+            "type": "string",
+            "description": "Limit the rule to one tool; omitted matches every tool."
+          },
+          "target": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "Absolute path prefix; covers that path and its descendants."
+              },
+              "command": {
+                "type": "string",
+                "description": "First word of the command, such as rm or git."
+              },
+              "host": {
+                "type": "string",
+                "description": "Host or domain; also covers its subdomains."
+              }
+            }
+          }
+        }
+      },
+      "description": "Rules the user approved to skip confirmation, limited to their target. Project and global files hold their own lists."
+    },
     "doubleEscapeAction": {
       "anyOf": [
         {

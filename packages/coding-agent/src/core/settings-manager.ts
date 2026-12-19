@@ -8,6 +8,12 @@ import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import {
+	addUniqueApprovalRule,
+	removeApprovalRule,
+	type ToolApprovalRule,
+	type ToolApprovalTarget,
+} from "./approval-rules.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
@@ -28,6 +34,7 @@ import type {
 } from "./settings-schema.ts";
 
 export type {
+	ApprovalRuleSetting,
 	BranchSummarySettings,
 	CacheWarmingMode,
 	CodemodeMode,
@@ -182,6 +189,14 @@ function toSettingsError(scope: SettingsScope, error: unknown, path?: string): S
 		scope,
 		...(path ? { path } : {}),
 		error: error instanceof Error ? error : new Error(String(error)),
+	};
+}
+
+function copyApprovalTarget(target: ToolApprovalTarget): ToolApprovalTarget {
+	return {
+		...(target.path === undefined ? {} : { path: target.path }),
+		...(target.command === undefined ? {} : { command: target.command }),
+		...(target.host === undefined ? {} : { host: target.host }),
 	};
 }
 
@@ -482,6 +497,55 @@ export class SettingsManager {
 
 	getProjectSettings(): Settings {
 		return structuredClone(this.projectSettings);
+	}
+
+	/** The approval rules in one settings file, without the other layer's rules. */
+	getApprovalRulesForScope(scope: "project" | "global"): ToolApprovalRule[] {
+		const settings = scope === "global" ? this.globalSettings : this.projectSettings;
+		return (settings.approvalRules ?? []).map((rule) => ({
+			rule: rule.rule,
+			...(rule.toolName ? { toolName: rule.toolName } : {}),
+			...(rule.target ? { target: copyApprovalTarget(rule.target) } : {}),
+		}));
+	}
+
+	getGlobalApprovalRules(): ToolApprovalRule[] {
+		return this.getApprovalRulesForScope("global");
+	}
+
+	getProjectApprovalRules(): ToolApprovalRule[] {
+		return this.getApprovalRulesForScope("project");
+	}
+
+	/** Save a rule to one settings file. A write to an untrusted project throws. */
+	addApprovalRule(scope: "project" | "global", rule: ToolApprovalRule): void {
+		if (scope === "global") {
+			this.globalSettings.approvalRules = addUniqueApprovalRule(this.globalSettings.approvalRules ?? [], rule);
+			this.markModified("approvalRules");
+			this.save();
+			return;
+		}
+		this.updateProjectSettings("approvalRules", (settings) => {
+			settings.approvalRules = addUniqueApprovalRule(settings.approvalRules ?? [], rule);
+		});
+	}
+
+	/** Remove a rule from one settings file and report whether it was there. */
+	removeApprovalRule(scope: "project" | "global", rule: ToolApprovalRule): boolean {
+		const settings = scope === "global" ? this.globalSettings : this.projectSettings;
+		const before = settings.approvalRules ?? [];
+		const after = removeApprovalRule(before, rule);
+		if (after.length === before.length) return false;
+		if (scope === "global") {
+			this.globalSettings.approvalRules = after;
+			this.markModified("approvalRules");
+			this.save();
+			return true;
+		}
+		this.updateProjectSettings("approvalRules", (project) => {
+			project.approvalRules = after;
+		});
+		return true;
 	}
 
 	isProjectTrusted(): boolean {

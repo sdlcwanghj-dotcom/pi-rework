@@ -15,6 +15,22 @@ You can isolate the complete Pi process or keep Pi on the host and route selecte
 
 The method changes where extensions run. When the complete Pi process runs inside an isolated environment, its extensions run there too. When host Pi delegates built-in tools through Gondolin, other extension tools still run on the host unless they also delegate their work.
 
+## Use the built-in shell sandbox
+
+Pi has a smaller local boundary that does not require a container. It applies the default deterministic tool policy to model-initiated calls and wraps built-in `bash` and PowerShell execution with an OS sandbox when the platform provides one.
+
+| Platform | Built-in shell boundary | What it covers |
+|---|---|---|
+| Linux with `bwrap` | bubblewrap | Local shell tools only: host read-only, workspace writable, private `/tmp`, credential directories masked, network off unless approved |
+| macOS | `sandbox-exec` | Local shell tools only: writes limited to the workspace and temporary folders, credential directories unreadable, network off unless approved |
+| Windows and other platforms | Policy-only fallback | No process or filesystem boundary; startup reports a warning |
+
+Install bubblewrap on Linux to enable the OS boundary (for example, `sudo apt install bubblewrap`). Pi probes the sandbox at startup and falls back with an explicit diagnostic when it cannot start.
+
+An interactive approval can allow one shell call to use the network. Inside the OS sandbox that removes the network restriction for that call; it is not a per-host firewall rule. An approval for a path outside the workspace makes that path writable through its nearest existing ancestor for the duration of the call, so a new file can be created.
+
+The built-in boundary is narrower than a container. It does not sandbox the Pi process, extensions, or extension tools that execute in-process. It also does not protect platforms where the startup warning says only the policy applies. Use a container or VM when extensions and the complete Pi process also need to be isolated.
+
 ## Decide what Pi can access
 
 An isolated process can still affect resources you expose to it:

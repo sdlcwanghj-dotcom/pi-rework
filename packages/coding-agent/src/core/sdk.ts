@@ -33,6 +33,7 @@ import {
 	SettingsManager,
 } from "./settings-manager.ts";
 import { time } from "./timings.ts";
+import { createToolSandbox, type ToolSandbox } from "./tool-sandbox.ts";
 import {
 	createBashTool,
 	createCodingTools,
@@ -102,6 +103,10 @@ export interface CreateAgentSessionOptions {
 	customTools?: ToolDefinition[];
 	/** Permission policy for tool calls. Default: the deterministic safe policy. */
 	toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	/** OS sandbox for local shell commands. Default: the strongest this platform supports, or none. */
+	toolSandbox?: ToolSandbox;
+	/** Startup reports the chosen sandbox's limitations; a caller that already reported them can turn this off. */
+	reportToolSandbox?: boolean;
 
 	/** Resource loader. When omitted, DefaultResourceLoader is used. */
 	resourceLoader?: ResourceLoader;
@@ -482,6 +487,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		excludedToolNames,
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
+		toolSandbox:
+			options.toolSandbox ?? (options.reportToolSandbox === false ? undefined : createToolSandbox().sandbox),
 	});
 
 	const extensionsResult = resourceLoader.getExtensions();
