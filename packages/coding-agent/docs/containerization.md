@@ -25,7 +25,7 @@ Pi has a smaller local boundary that does not require a container. It applies th
 | macOS | `sandbox-exec` | Local shell tools only: writes limited to the workspace and temporary folders, credential directories unreadable, network off unless approved |
 | Windows and other platforms | Policy-only fallback | No process or filesystem boundary; startup reports a warning |
 
-Install bubblewrap on Linux to enable the OS boundary (for example, `sudo apt install bubblewrap`). Pi probes the sandbox at startup and falls back with an explicit diagnostic when it cannot start.
+Install bubblewrap on Linux to enable the OS boundary (for example, `sudo apt install bubblewrap`). Pi probes the sandbox at startup and falls back with an explicit diagnostic when it cannot start. The Linux bubblewrap boundary has been smoke-tested with a real installation. The macOS `sandbox-exec` path has not been verified on a real macOS host.
 
 An interactive approval can allow one shell call to use the network. Inside the OS sandbox that removes the network restriction for that call; it is not a per-host firewall rule. An approval for a path outside the workspace makes that path writable through its nearest existing ancestor for the duration of the call, so a new file can be created.
 

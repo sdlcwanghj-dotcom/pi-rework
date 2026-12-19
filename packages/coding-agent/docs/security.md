@@ -20,9 +20,13 @@ In print, JSON, and other non-interactive runs, a call that needs confirmation i
 
 On Linux, when `bwrap` is installed and can start, local shell tools run with the host read-only, the workspace writable, a private `/tmp`, credential directories masked, and no network. On macOS, `sandbox-exec` limits writes to the workspace and temporary folders, hides credential directories, and denies network access. An approved network call removes that network restriction for the duration of the shell call; approval does not create a host allowlist, so the command can reach any destination reachable from the sandbox. An approved outside path is made writable through its nearest existing ancestor, so a new file can be created.
 
-Windows and platforms without a usable OS sandbox report a startup warning and fall back to policy-only execution. That fallback is not a real process or filesystem boundary.
+## Known limitations
 
-The policy constrains calls issued by the model and agents it starts. Extensions still execute inside the Pi process, and `!` commands run by the user are not permission prompts. When an OS sandbox is active it covers the built-in local shell tools, not extension tools or the Pi process itself.
+- Windows and platforms without a usable OS sandbox are policy-only. A startup warning says so, and there is no process or filesystem boundary.
+- Extensions execute inside the Pi process and are not constrained by the shell sandbox.
+- `!` commands the user runs directly in interactive mode do not pass through this policy approval.
+
+The policy constrains calls issued by the model and agents it starts. When an OS sandbox is active it covers the built-in local shell tools, not extension tools or the Pi process itself.
 
 ## Choose how to run Pi
 
