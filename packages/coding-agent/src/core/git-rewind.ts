@@ -138,6 +138,8 @@ export class GitFileRewind {
 	private lastErrorMessage: string | undefined;
 	/** Worktree paths written by this session's write tools since the last turn boundary. */
 	private readonly attributedWrites = new Set<string>();
+	/** Workspace trees captured before an allowed shell call, keyed by its tool call id. */
+	private readonly pendingShellSnapshots = new Map<string, string>();
 
 	constructor(cwd: string, store: GitCheckpointStore = new GitCheckpointStore()) {
 		this.cwd = resolvePath(cwd);
@@ -285,18 +287,50 @@ export class GitFileRewind {
 	}
 
 	/**
-	 * Checkpoint before an allowed shell call that may change files. The policy cannot name the files
-	 * the shell will write, so the checkpoint covers the whole session scope.
+	 * Checkpoint before an allowed shell call that may change files, and remember its tree so
+	 * {@link recordShellResult} can attribute the paths it changed to this call. The policy cannot
+	 * name the files a shell command writes, so the checkpoint covers the whole session scope.
 	 */
-	async recordShellWrite(host: GitRewindHost): Promise<void> {
+	async recordShellWrite(host: GitRewindHost, toolCallId: string): Promise<void> {
 		const repo = await this.getRepository();
 		if (!repo) return;
 		try {
 			const snapshot = await this.store.snapshot(repo);
 			await this.recordCheckpointForCurrentPosition(host, repo, snapshot.tree);
+			this.pendingShellSnapshots.set(toolCallId, snapshot.tree);
 		} catch (error) {
 			this.reportError(host, "shell checkpoint", error);
 		}
+	}
+
+	/**
+	 * Compare the workspace with the tree captured before this shell call and attribute the changed
+	 * paths to the call. The computed paths also let memory mark the exact facts the shell touched.
+	 */
+	async recordShellResult(host: GitRewindHost, toolCallId: string): Promise<string[]> {
+		const before = this.pendingShellSnapshots.get(toolCallId);
+		this.pendingShellSnapshots.delete(toolCallId);
+		const repo = await this.getRepository();
+		if (before === undefined || !repo) return [];
+		try {
+			const after = await this.store.snapshot(repo);
+			const paths = await this.store.changedPaths(repo, before, after.tree);
+			const scopePrefix = repo.scope === "" ? "" : `${repo.scope}/`;
+			for (const path of paths) {
+				const scoped =
+					scopePrefix === "" ? path : path.startsWith(scopePrefix) ? path.slice(scopePrefix.length) : undefined;
+				if (scoped) this.attributedWrites.add(scoped);
+			}
+			return paths;
+		} catch (error) {
+			this.reportError(host, "shell result checkpoint", error);
+			return [];
+		}
+	}
+
+	/** Drop a shell call's captured tree when the call ends without reporting a result. */
+	discardShellWrite(toolCallId: string): void {
+		this.pendingShellSnapshots.delete(toolCallId);
 	}
 
 	/** Record a turn-boundary checkpoint of the current workspace on the current position. */
@@ -450,8 +484,8 @@ export function createGitRewindExtension(
 	addHandler<PreToolWriteEvent, void>(extension, "pre_tool_write", (event, ctx) =>
 		rewind.recordToolWrite(hostFromContext(ctx, appendCheckpoint), event.path),
 	);
-	addHandler<PreToolMayWriteEvent, void>(extension, "pre_tool_may_write", (_event, ctx) =>
-		rewind.recordShellWrite(hostFromContext(ctx, appendCheckpoint)),
+	addHandler<PreToolMayWriteEvent, void>(extension, "pre_tool_may_write", (event, ctx) =>
+		rewind.recordShellWrite(hostFromContext(ctx, appendCheckpoint), event.toolCallId),
 	);
 	addHandler<InputEvent, InputEventResult | undefined>(extension, "input", async (event, ctx) => {
 		if (event.streamingBehavior === undefined) {

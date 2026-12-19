@@ -302,6 +302,100 @@ describe("task memory integration", () => {
 		});
 	});
 
+	it("records the files a shell command actually changed from the git snapshot", async () => {
+		const harness = await createMemoryHarness();
+		initRepo(harness.tempDir);
+		const source = join(harness.tempDir, "shell-target.ts");
+		writeFileSync(source, "one\n");
+		git(harness.tempDir, ["add", "shell-target.ts"]);
+		git(harness.tempDir, ["commit", "-m", "source"]);
+
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("task_memory", {
+						addFacts: [
+							{
+								id: "f1",
+								statement: "shell-target.ts contains one",
+								sources: ["shell-target.ts"],
+								verifiedBy: "read",
+							},
+						],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded"),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo two > shell-target.ts" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("changed"),
+		]);
+
+		await harness.session.prompt("Record the fact");
+		await harness.session.prompt("Write through a shell");
+
+		const bashEffect = [...readRecordedFileEffects(harness.sessionManager.getBranch()).values()].find(
+			(effect) => effect.toolName === "bash",
+		);
+		expect(bashEffect?.modified).toEqual([source]);
+		expect(bashEffect?.unknown).toBeUndefined();
+		const fact = readTaskMemory(harness.sessionManager.getBranch()).facts[0];
+		expect(fact.status).toBe("stale");
+		expect(fact.staleReason).toContain("modified by bash");
+	});
+
+	it("does not report a shell-written file as unattributed on tree restore", async () => {
+		const harness = await createMemoryHarness();
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		initRepo(harness.tempDir);
+		const source = join(harness.tempDir, "README.md");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("task_memory", {
+						addFacts: [
+							{ id: "f1", statement: "README says initial", sources: ["README.md"], verifiedBy: "read" },
+						],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded"),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo shell > README.md" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("changed"),
+		]);
+		await harness.session.prompt("Record the fact");
+		const manager = harness.sessionManager;
+		const branchA = manager.getLeafId();
+		if (branchA === null) throw new Error("expected the first branch to have a leaf");
+		const host: GitRewindHost = {
+			manager,
+			hasUI: false,
+			ui: { notify: () => {}, select: async () => undefined },
+			appendCheckpoint: (record) => {
+				appendGitCheckpointEntry(manager, record);
+			},
+		};
+		const rewind = new GitFileRewind(harness.tempDir);
+		await rewind.recordTurnBoundary(host);
+		manager.appendMessage(userMsg("second branch"));
+		const second = manager.appendMessage(assistantMsg("second answer"));
+		await harness.session.prompt("Write through a shell");
+		expect(readFileSync(source, "utf8")).toBe("shell\n");
+
+		manager.branch(branchA);
+		writeFileSync(source, "initial\n");
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({ select: async () => TREE_RESTORE_CHOICE }),
+		});
+		await harness.session.navigateTree(second, { summarize: false });
+		expect(manager.getLeafId()).toBe(second);
+	});
+
 	it("marks stale facts before session_tree listeners after a file restore", async () => {
 		let statusAtEvent: string | undefined;
 		const harness = await createHarness({

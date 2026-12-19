@@ -243,6 +243,24 @@ export class GitCheckpointStore {
 	}
 
 	/**
+	 * Worktree-root-relative POSIX paths whose recorded content or mode differs between two captured
+	 * trees. Unlike {@link diffTrees}, this needs no file content and is cheap for large snapshots.
+	 */
+	async changedPaths(repo: GitRepository, fromTree: string, toTree: string): Promise<string[]> {
+		if (fromTree === toTree) return [];
+		const [from, to] = await Promise.all([this.listTreeEntries(repo, fromTree), this.listTreeEntries(repo, toTree)]);
+		const changed = new Set<string>();
+		for (const [path, entry] of from) {
+			const other = to.get(path);
+			if (!other || other.oid !== entry.oid || other.mode !== entry.mode) changed.add(path);
+		}
+		for (const path of to.keys()) {
+			if (!from.has(path)) changed.add(path);
+		}
+		return [...changed].sort();
+	}
+
+	/**
 	 * Make the working tree files match `targetTree`, comparing against `currentTree`.
 	 * Only files captured in those trees are written or removed: ignored files, excluded paths, and
 	 * anything outside the captured scope stay untouched. The git index and refs are not modified.

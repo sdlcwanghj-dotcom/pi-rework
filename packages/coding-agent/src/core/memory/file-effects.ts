@@ -33,6 +33,8 @@ export interface ToolFileEffectsContext {
 	readOnlyHint?: boolean;
 	/** Absolute path a `pre_tool_write` hook reported for this call. */
 	writePath?: string;
+	/** Absolute paths the git-backed shell snapshot observed this call change. */
+	observed?: { modified: readonly string[] };
 }
 
 /** A declared tool with no file effects (sessions state, search, orchestration). */
@@ -581,6 +583,8 @@ export function resolveToolFileEffects(context: ToolFileEffectsContext): ToolFil
 			if (!command.trim()) return { read: dedupePaths(read), modified: dedupePaths(modified) };
 			const parsed = parseShell(command);
 			if (parsed.unknownReason) {
+				// The git-backed shell snapshot knows the files the command actually changed.
+				if (context.observed?.modified !== undefined) return { read: [], modified: [...context.observed.modified] };
 				return {
 					read: dedupePaths(read),
 					modified: dedupePaths(modified),
@@ -618,6 +622,8 @@ export function resolveToolFileEffects(context: ToolFileEffectsContext): ToolFil
 					(path) => addModified(resolvePath(currentCwd, path)),
 				);
 				if (problem) {
+					if (context.observed?.modified !== undefined)
+						return { read: [], modified: [...context.observed.modified] };
 					return { read: dedupePaths(read), modified: dedupePaths(modified), unknown: `${toolName}: ${problem}` };
 				}
 			}

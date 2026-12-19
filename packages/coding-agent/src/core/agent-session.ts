@@ -14,7 +14,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -1515,7 +1515,8 @@ export class AgentSession {
 			this._callSources.delete(toolCall.id);
 			this._callToolNames.delete(toolCall.id);
 		}
-		this._recordToolFileEffects(toolCall.id, toolCall.name, args, parentToolCallId, agentId);
+		const shellPaths = await this._gitRewind.recordShellResult(this._createGitRewindHost(), toolCall.id);
+		this._recordToolFileEffects(toolCall.id, toolCall.name, args, parentToolCallId, agentId, shellPaths);
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
@@ -1565,10 +1566,17 @@ export class AgentSession {
 		args: unknown,
 		parentToolCallId: string | undefined,
 		agentId: string | undefined,
+		shellPaths: readonly string[],
 	): void {
 		const definition = this._toolDefinitions.get(toolName)?.definition;
 		const input = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : undefined;
 		const writePath = input ? this._writePath(toolName, input) : undefined;
+		// A git-backed shell snapshot knows the files the command changed. Reported tool paths are
+		// already absolute; shell snapshot paths are relative to the worktree and versioned by git.
+		const observed =
+			(toolName === "bash" || toolName === "powershell") && shellPaths.length > 0
+				? { modified: shellPaths.map((path) => resolve(this._cwd, path)) }
+				: undefined;
 		const effects = resolveToolFileEffects({
 			toolName,
 			args: input,
@@ -1578,6 +1586,7 @@ export class AgentSession {
 				? { readOnlyHint: definition.annotations.readOnlyHint }
 				: {}),
 			...(writePath ? { writePath } : {}),
+			...(observed ? { observed } : {}),
 		});
 		const current = readTaskMemory(this.sessionManager.getBranch());
 		const applied = applyToolFileEffects(current, effects, toolName, this._cwd);
