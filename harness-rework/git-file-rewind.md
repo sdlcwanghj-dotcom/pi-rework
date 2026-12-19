@@ -77,7 +77,7 @@ checkpoint 以会话启动时的 `cwd` 为范围：解析到包含它的 git wor
 - **LFS 与 filter**：临时 index 走 git 的 filter/index 规则；LFS 受管文件可能以过滤后的 blob 进入对象库，恢复不保证重新 smudge 出原始大文件。需要 LFS 保真时应单独设计。
 - **脏工作区**：恢复会覆盖或删除用户未提交的已捕获修改，但会先展示 diff 和未归属修改；确认期间工作区再次变化则拒绝恢复。index 不动。
 - **非 git / 跨 worktree / 子目录**：非 git 明确降级为只导航；跨 worktree 不共享 checkpoint；子目录会话只恢复自己的子树，仓库其它路径不动。
-- **shell 写入**：`pre_tool_write` 覆盖命名了 `path` 的 `write`/`edit`；`pre_tool_may_write` 覆盖策略判定可能写文件的 `bash`/`powershell` 调用。后者在命令执行前对整个会话范围做 checkpoint，因为执行前无法可靠解析出全部写入路径。代价是每次非只读 shell 调用都要哈希一次工作区；只读命令不触发。shell 写入的路径归属仍然未知，恢复前会把相关改动提示为可能无法归属，而不静默当成会话写入。
+- **shell 写入**：`pre_tool_write` 覆盖命名了 `path` 的 `write`/`edit`；`pre_tool_may_write` 覆盖策略判定可能写文件的 `bash`/`powershell` 调用。后者在命令执行前对整个会话范围做 checkpoint，命令结束后再快照一次，用两棵树对比出实际变化的路径，登记为该次 shell 调用的写入。代价是每次非只读 shell 调用要扫描两次工作区；只读命令不触发。写入被静态解析误判为 unknown 时，这份实测路径会代替推测结果，记忆据此精确标记受影响的事实。
 - **子 agent worktree**：通过父会话 `runWithParent` 的调用会走父会话的 `pre_tool_write` 和父 worktree 的 relative path；独立 AgentSession/worktree 的子 agent 由它自己的会话记录 checkpoint，父会话不会看到跨 worktree 的写入。
 
 ## 扩展与复用
