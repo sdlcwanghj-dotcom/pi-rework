@@ -157,6 +157,7 @@ import {
 	normalizeBuildSystemPromptOptions,
 	type SystemPromptModel,
 } from "./system-prompt.ts";
+import { createDefaultToolPolicy } from "./tool-policy.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { resolveToCwd } from "./tools/path-utils.ts";
@@ -357,9 +358,9 @@ export interface AgentSessionConfig {
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
 	/**
-	 * The permission policy for tool calls. Without one every call is allowed; `pi` passes the
-	 * deterministic default policy. Tool calls of an agent a tool starts read it from the parent
-	 * session, so a subagent inherits the policy.
+	 * The permission policy for tool calls. When absent, the session uses `createDefaultToolPolicy()`;
+	 * a host can replace it or read one at call time with `ToolPolicyAccessor`. Tool calls of an agent
+	 * a tool starts read it from the parent session, so a subagent inherits the policy.
 	 */
 	toolPolicy?: ToolPolicy | ToolPolicyAccessor;
 }
@@ -566,6 +567,8 @@ export class AgentSession {
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
 	private _toolPolicy?: ToolPolicy | ToolPolicyAccessor;
+	/** The default policy, built once; it is stateless after construction. */
+	private _defaultToolPolicy?: ToolPolicy;
 	/** Source of each tool call in flight, so calls of a child agent report `agent` and its nested calls inherit it. */
 	private readonly _callSources = new Map<string, { source: ToolCallSource; agentId: string }>();
 	/** Registered name of each tool call in flight, for the parent of a call whose host names no caller tool. */
@@ -975,8 +978,14 @@ export class AgentSession {
 		}
 	}
 
-	private _resolveToolPolicy(): ToolPolicy | undefined {
-		return typeof this._toolPolicy === "function" ? this._toolPolicy() : this._toolPolicy;
+	private _resolveToolPolicy(): ToolPolicy {
+		const policy = typeof this._toolPolicy === "function" ? this._toolPolicy() : this._toolPolicy;
+		if (policy) return policy;
+		this._defaultToolPolicy ??= createDefaultToolPolicy({
+			cwd: this._cwd,
+			projectTrusted: this.settingsManager.isProjectTrusted(),
+		});
+		return this._defaultToolPolicy;
 	}
 
 	/** Declared capabilities for Pi's own tools. An extension tool declares none, so its calls are decided as unknown. */
@@ -1004,6 +1013,23 @@ export class AgentSession {
 		if (toolName !== "write" && toolName !== "edit") return undefined;
 		const path = input.path;
 		return typeof path === "string" ? resolveToCwd(path, this._cwd) : undefined;
+	}
+
+	/** The absolute paths a file tool's call names, for the policy's workspace check. */
+	private _readPaths(toolName: string, input: Record<string, unknown>): string[] {
+		if (toolName === "read") {
+			const path = input.path ?? input.file_path ?? input.filePath;
+			return typeof path === "string" ? [resolveToCwd(path, this._cwd)] : [];
+		}
+		if (toolName === "grep" || toolName === "find" || toolName === "ls") {
+			const path = input.path;
+			return typeof path === "string" ? [resolveToCwd(path, this._cwd)] : [this._cwd];
+		}
+		if (toolName === "bash" || toolName === "powershell") {
+			const cwd = input.cwd;
+			return typeof cwd === "string" ? [resolveToCwd(cwd, this._cwd)] : [this._cwd];
+		}
+		return [];
 	}
 
 	/** The tool as a hook sees it: its name and registered introspection, with no author hints as policy inputs. */
@@ -1052,6 +1078,7 @@ export class AgentSession {
 		const tool = this._hookTool(toolName, this._getToolExposure(toolName));
 		const capabilities = this._toolCapabilities(toolName);
 		const path = this._writePath(toolName, input);
+		const paths = path ? [path, ...this._readPaths(toolName, input)] : this._readPaths(toolName, input);
 		const scope = {
 			toolName,
 			toolCallId,
@@ -1084,9 +1111,14 @@ export class AgentSession {
 		}
 
 		const policy = this._resolveToolPolicy();
-		let decision: ToolPolicyDecision = policy
-			? await policy.query({ toolName, source, capabilities, paths: path ? [path] : [] })
-			: { decision: "allow", reason: "No permission policy is configured" };
+		let decision: ToolPolicyDecision = await policy.query({
+			toolName,
+			source,
+			toolCallId,
+			input,
+			capabilities,
+			paths,
+		});
 
 		if (runner.hasHandlers("tool_call")) {
 			let hookDecision: ToolCallEventResult | undefined;

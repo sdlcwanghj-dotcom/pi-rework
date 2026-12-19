@@ -1413,6 +1413,10 @@ export interface ToolCallOrigin {
 export interface ToolCapabilityQuery {
 	toolName: string;
 	source: ToolCallSource;
+	/** The call's id; a sandbox permit for this call is recorded under it after the policy approves. */
+	toolCallId?: string;
+	/** The call's validated arguments, for a policy that reads a command's text. */
+	input?: Record<string, unknown>;
 	/** Declared for Pi's own tools by name. Empty for a tool's effects the policy does not know. */
 	capabilities: readonly ToolCapability[];
 	/**
@@ -1422,13 +1426,24 @@ export interface ToolCapabilityQuery {
 	paths: readonly string[];
 }
 
+/** A path, command, or host that a policy rule confirmed, and that a saved rule must cover. */
+export interface ToolApprovalTarget {
+	/** An absolute path prefix; it matches that path and every path below it, but not a sibling with the same prefix. */
+	path?: string;
+	/** The first word of a shell command, without a directory or executable suffix. */
+	command?: string;
+	/** A host, or a domain that also covers its subdomains. */
+	host?: string;
+}
+
 /**
  * What a permission policy decided, and why. `confirm` asks the human; without one the call is denied.
  * A `deny` with `terminate` also ends the run after the current batch when every call in it denies so.
+ * A `confirm` with `target` can be saved as a rule that covers that target only, not every call of the rule.
  */
 export type ToolPolicyDecision =
-	| { decision: "allow"; reason: string; rule?: string }
-	| { decision: "confirm"; reason: string; rule?: string }
+	| { decision: "allow"; reason: string; rule?: string; target?: ToolApprovalTarget }
+	| { decision: "confirm"; reason: string; rule?: string; target?: ToolApprovalTarget }
 	| { decision: "deny"; reason: string; rule?: string; terminate?: boolean };
 
 /** The permission policy of a session. The deterministic default is `createDefaultToolPolicy()` in `core/tool-policy.ts`. */

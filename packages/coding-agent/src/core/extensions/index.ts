@@ -182,6 +182,7 @@ export type {
 	TerminalInputHandler,
 	ThinkingLevelSelectEvent,
 	ToolAnnotations,
+	ToolApprovalTarget,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolCallIdentity,
