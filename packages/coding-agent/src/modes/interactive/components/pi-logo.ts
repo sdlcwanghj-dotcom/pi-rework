@@ -38,3 +38,13 @@ export function piWordmark(): string {
 	const mode = theme.getColorMode();
 	return `${foregroundAnsi(CORAL, mode)}P${RESET}${foregroundAnsi(YELLOW, mode)}i${RESET}`;
 }
+
+/**
+ * The startup header wordmark. A rework build names itself, so it is never mistaken for the stock
+ * Pi process that may run from another install on the same machine.
+ */
+export function appWordmark(buildLabel: string): string {
+	return buildLabel
+		? `${piWordmark()}${foregroundAnsi(CORAL, theme.getColorMode())}·${RESET}${buildLabel}`
+		: piWordmark();
+}

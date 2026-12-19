@@ -4,7 +4,9 @@
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
 	"piConfig": {
-		"configDir": ".pi"
+		"name": "pi-rework",
+		"title": "π-rework",
+		"configDir": ".pi-rework"
 	},
 	"bin": {
 		"pi": "dist/bundle/cli.js"

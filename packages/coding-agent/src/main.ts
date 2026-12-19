@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
@@ -37,14 +38,26 @@ import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
 import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
-import { APP_NAME, ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
+import {
+	APP_NAME,
+	ENV_SESSION_DIR,
+	expandTildePath,
+	getAgentDir,
+	getPackageDir,
+	getStockAgentDir,
+	VERSION,
+} from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
 	type AgentSessionRuntimeDiagnostic,
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
-import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
+import {
+	formatNoModelsAvailableMessage,
+	formatStockProvidersHint,
+	readStockProviderIds,
+} from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
@@ -603,6 +616,13 @@ export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 }
 
+/** Provider names logged into the stock install, when this build uses a different agent directory. */
+function stockProviderHint(): string | undefined {
+	const dir = getStockAgentDir();
+	if (!dir) return undefined;
+	return formatStockProvidersHint(readStockProviderIds(join(dir, "auth.json")));
+}
+
 export async function main(cliArgs: string[], options?: MainOptions) {
 	resetTimings();
 	// First, before anything reads the agent dir, and before subcommands are recognized so the flag works with them.
@@ -1020,6 +1040,8 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 
 	if (appMode !== "interactive" && !session.model) {
 		console.error(chalk.red(formatNoModelsAvailableMessage()));
+		const stockHint = stockProviderHint();
+		if (stockHint) console.error(chalk.yellow(stockHint));
 		process.exit(1);
 	}
 

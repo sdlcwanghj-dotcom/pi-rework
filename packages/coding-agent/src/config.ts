@@ -583,6 +583,8 @@ interface PackageJson {
 	version?: string;
 	piConfig?: {
 		name?: string;
+		/** Wordmark shown in the terminal title and startup header; defaults to the name or "π". */
+		title?: string;
 		configDir?: string;
 	};
 }
@@ -600,9 +602,14 @@ try {
 }
 
 const piConfigName: string | undefined = pkg.piConfig?.name;
+const piConfigTitle: string | undefined = pkg.piConfig?.title;
+/** Identifies this build in paths, environment variables, and every message that names the app. */
 export const PACKAGE_NAME: string = pkg.name || "@earendil-works/pi-coding-agent";
 export const APP_NAME: string = piConfigName || "pi";
-export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
+/** The wordmark for the terminal title and startup header, without changing APP_NAME's environment and path use. */
+export const APP_TITLE: string = piConfigTitle ?? (piConfigName ? APP_NAME : "π");
+/** The build shown after the version, so a rework build never looks like the stock one. */
+export const BUILD_LABEL: string = pkg.piConfig?.name || "";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
 export const VERSION: string = pkg.version || "0.0.0";
 
@@ -649,6 +656,15 @@ export function usesDefaultAgentDir(): boolean {
 
 function getHomeAgentDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
+}
+
+/**
+ * The agent directory of the stock "pi" install (e.g. ~/.pi/agent), for a build whose own
+ * CONFIG_DIR_NAME differs. Undefined for the stock build itself.
+ */
+export function getStockAgentDir(): string | undefined {
+	if (CONFIG_DIR_NAME === ".pi") return undefined;
+	return join(homedir(), ".pi", "agent");
 }
 
 /** Get path to user's custom themes directory */
