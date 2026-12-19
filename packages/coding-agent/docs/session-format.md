@@ -181,6 +181,20 @@ Pi stores git file-rewind checkpoints as custom entries with `customType` `pi.gi
 
 Checkpoint objects live only in the repository's object database. Pi creates no refs for them and does not move `HEAD`, the current branch, or the user's index.
 
+Fields:
+- `checkpoint`: unreferenced commit id holding the captured tree
+- `tree`: captured tree id; two checkpoints with the same tree describe the same files
+- `baseHead`: `HEAD` when the checkpoint was created, or `null` before the first commit
+- `createdAt`: ISO 8601 creation time
+- `anchorId`: the session entry whose file state this checkpoint records, or `null` before the first entry. Pi stores the checkpoint as a side child of the current leaf and keeps the conversation leaf unchanged; lookup follows this anchor back to the conversation entry.
+- `worktree`, `scope`: the absolute worktree root and the session directory relative to it. A checkpoint is only used for the same worktree and scope.
+
+Pi creates a checkpoint before each allowed `write`/`edit` call (including nested `ctx.executeTool()` and child-agent calls routed through the parent session), at idle turn starts and agent settlement, and when `/tree` leaves a workspace. Denied or non-interactive-confirmed writes never reach that hook, so they create no write checkpoint. Shell commands do not name a write path and therefore only produce turn-boundary checkpoints.
+
+The checkpoint captures tracked files and untracked files that git does not ignore inside `scope`. Ignored paths, dependency directories, secret-looking untracked files, and files outside `scope` are not captured and are not overwritten or deleted on restore. Checkpoints are unreferenced objects: a later `git gc --prune` can remove them, after which Pi reports the checkpoint as missing and only navigates.
+
+File rewind and memory are separate records. A checkpoint is written before the file changes; `pi.memory.file-effects` is written after the tool call and marks affected verified facts stale. On `/tree`, Pi restores files after moving the leaf and before emitting `session_tree`, so memory can refresh verified facts on that event or when preparing the next request. Memory snapshots are branch entries too: navigating can restore a fact snapshot from the target branch, so a fact stays verified when the restored file still matches its recorded fingerprint and becomes stale only when the target checkpoint differs from that fingerprint.
+
 ### CustomMessageEntry
 
 Extension-injected messages that DO participate in LLM context.
