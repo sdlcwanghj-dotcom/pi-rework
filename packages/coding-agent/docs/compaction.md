@@ -82,6 +82,12 @@ What the LLM sees:
 
 On repeated compactions, the summarized span starts at the previous compaction's kept boundary (`firstKeptEntryId`), not at the compaction entry itself, falling back to the entry after the previous compaction if that kept entry cannot be found in the path. A retain-none compaction records its own ID as `firstKeptEntryId`; repeated compaction starts after that entry. This preserves messages that survived the earlier compaction by including them in the next summarization pass as well. Pi also recalculates `tokensBefore` from the rebuilt, context-edited session projection before writing the new `CompactionEntry`, so the token count reflects the actual pre-compaction context being replaced. Omitted raw entries remain stored but do not affect cut selection, summaries, checkpoints, or token estimates.
 
+### Inspect and compare compactions
+
+`/context` shows the latest compaction on the current branch: its reason (`manual`, `threshold`, or `overflow`), whether Pi or an extension generated it, when it ran, how many tokens it replaced, how long it took, the summary's billed tokens and cost when usage was recorded, and the summary text. When the branch has more than one compaction, `/context` also shows the previous compaction and its summary, so two manual `/compact` runs can be compared directly.
+
+The same data is available programmatically through `buildCompactionReport(branch)`, which returns `history` in branch order and `latest`. A compaction's cost comes from the summary LLM call's `usage`, not from a separate accounting entry. If an older or extension-provided compaction recorded no usage or duration, the report leaves those values undefined instead of inventing them.
+
 ### Overflow and Length Recovery Ordering
 
 Recovery preserves the existing lifecycle and queue order. The completed attempt remains visible to `turn_end` and `agent_end`; post-run recovery then repairs persisted model context before a fresh retry:
@@ -153,12 +159,16 @@ interface CompactionEntry<T = unknown> {
   usage?: Usage;       // LLM usage that generated the summary
   fromHook?: boolean;  // true if provided by extension (legacy field name)
   details?: T;         // implementation-specific data
+  reason?: "manual" | "threshold" | "overflow";
+  elapsedMs?: number;  // wall-clock duration, including retries
+  systemMessage?: SystemMessage; // complete prompt/tool checkpoint at the boundary
 }
 
 // Default compaction uses this for details (from compaction.ts):
 interface CompactionDetails {
   readFiles: string[];
   modifiedFiles: string[];
+  unknownFiles?: string[]; // calls whose file effects could not be determined
 }
 ```
 
@@ -199,7 +209,9 @@ After navigation with summary:
 
 ### Cumulative File Tracking
 
-Default compaction and branch summarization track files cumulatively. Both extract file operations from tool calls in the messages being summarized. Compaction also carries file lists from the previous Pi-generated compaction. Branch summarization carries file lists from Pi-generated branch summaries in the entries it summarizes.
+Default compaction and branch summarization track files cumulatively. Both first read the `pi.memory.file-effects` custom entries on the summarized path, which record what each tool call read or modified, including bash commands, MCP tools that declare effects, nested `ctx.executeTool()` calls, and child-agent calls. This is the authoritative source when a call has a record; argument inspection remains the fallback for older sessions and extension-provided messages.
+
+When a tool cannot determine its file effects, the call is recorded as unknown rather than assumed harmless. Summaries append an `<unknown-files>` section, and the details carry `unknownFiles` for the next summary. Compaction also carries file lists from the previous Pi-generated compaction. Branch summarization carries file lists from Pi-generated branch summaries in the entries it summarizes.
 
 File tracking therefore accumulates across default compactions and nested default branch summaries. Pi does not automatically carry file lists from extension-generated summaries whose `fromHook` field is `true`; extensions manage their own `details` format.
 
@@ -271,6 +283,10 @@ path/to/file2.ts
 <modified-files>
 path/to/changed.ts
 </modified-files>
+
+<unknown-files>
+tool "mcp__db__write" did not declare its file effects; it may modify files
+</unknown-files>
 ```
 
 ### Message Serialization

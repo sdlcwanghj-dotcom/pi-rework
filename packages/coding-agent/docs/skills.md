@@ -52,6 +52,12 @@ Arguments after `/skill:name` are appended to the loaded instructions as a user 
 
 Set `disable-model-invocation: true` in frontmatter when a skill should be available only through its explicit command. The `enableSkillCommands` [setting](settings.md) controls whether skill commands appear in interactive command discovery; manually entered `/skill:name` commands still work.
 
+## Keep always-on instructions lean
+
+Context files such as `AGENTS.md` are sent on every request, while a skill costs only its name, description, and path until the model loads it. Keep build commands, prohibitions, and directory rules that apply to every task in `AGENTS.md`; move domain-specific procedures and reference material into a skill.
+
+The context-instruction budget defaults to 6000 tokens. Pi estimates it as `ceil(text characters / 4)`, including the `<project_context>` wrapper and each `<project_instructions path="...">` tag. `/context` reports a `[Context instructions]` warning when the files exceed the budget and names any single file whose own estimate is over 80% of the budget. It also warns when a global and project instruction state the same directive with opposite polarity. These checks are lexical aids, not a semantic merge: both files remain in the prompt unless you edit them.
+
 <a id="choose-where-it-loads"></a>
 
 ## Add it to Pi

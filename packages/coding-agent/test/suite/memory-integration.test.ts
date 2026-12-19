@@ -91,6 +91,32 @@ describe("task memory integration", () => {
 		expect(taskFacts).toContain("STALE");
 	});
 
+	it("persists staleness when a source changes outside a tool call before the next request", async () => {
+		const harness = await createMemoryHarness();
+		const source = join(harness.tempDir, "b.ts");
+		writeFileSync(source, "one\n");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("task_memory", {
+						addFacts: [{ id: "f1", statement: "b.ts contains one", sources: ["b.ts"], verifiedBy: "read b.ts" }],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("recorded"),
+			fauxAssistantMessage("checked"),
+		]);
+
+		await harness.session.prompt("Record the fact");
+		writeFileSync(source, "two\n");
+		await harness.session.prompt("Check again");
+
+		const fact = readTaskMemory(harness.sessionManager.getBranch()).facts[0];
+		expect(fact.status).toBe("stale");
+		expect(fact.staleReason).toContain("source changed");
+	});
+
 	it("injects editable project notes and re-verifiable suggestions from a trusted project", async () => {
 		const harness = await createMemoryHarness();
 		harness.settingsManager.setProjectTrusted(true);

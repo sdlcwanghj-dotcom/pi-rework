@@ -7,22 +7,33 @@ import {
 	contentText,
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
+	fauxToolCall,
 	type Model,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { generateBranchSummary } from "../../src/core/compaction/branch-summarization.ts";
-import { type CompactionPreparation, compact } from "../../src/core/compaction/index.ts";
-import { createFileOps } from "../../src/core/compaction/utils.ts";
+import {
+	type CompactionPreparation,
+	compact,
+	DEFAULT_COMPACTION_SETTINGS,
+	prepareCompaction,
+} from "../../src/core/compaction/index.ts";
+import { computeFileLists, createFileOps } from "../../src/core/compaction/utils.ts";
 import {
 	applyToolFileEffects,
+	FILE_EFFECTS_ENTRY_TYPE,
 	readTaskMemory,
 	renderTaskFacts,
 	renderTaskState,
 	updateTaskMemory,
 } from "../../src/core/memory/task-memory.ts";
 import type { SessionEntry } from "../../src/core/session-manager.ts";
-import { buildSystemPromptSections, diffSystemPromptSections } from "../../src/core/system-prompt.ts";
+import {
+	buildSystemPrompt,
+	buildSystemPromptSections,
+	diffSystemPromptSections,
+} from "../../src/core/system-prompt.ts";
 
 function createModel(): Model<"anthropic-messages"> {
 	return {
@@ -136,6 +147,22 @@ describe("memory evaluation", () => {
 		});
 	});
 
+	it("keeps the common rendered prefix when only task_facts changes", () => {
+		const options = {
+			cwd: "/repo",
+			contextFiles: [{ path: "/repo/AGENTS.md", content: "Run checks" }],
+			taskState: "Goal: one",
+			taskFacts: "(none)",
+			projectMemory: "Use rg",
+		};
+		const first = buildSystemPrompt(options);
+		const second = buildSystemPrompt({ ...options, taskFacts: "- [verified] changed" });
+		const boundary = first.indexOf("<task_facts>");
+		expect(boundary).toBeGreaterThan(0);
+		expect(first.slice(0, boundary)).toBe(second.slice(0, boundary));
+		expect(first.slice(0, boundary)).toContain("<task_state>");
+	});
+
 	it("keeps verified facts after compaction and tells the model to re-verify failures' conclusions", () => {
 		const snapshot = updateTaskMemory(
 			{
@@ -234,6 +261,74 @@ describe("memory evaluation", () => {
 		});
 		expect(withMessage.summary).toContain("branch summary");
 		expect(prompt).toContain("Failed Attempts");
+	});
+
+	it("passes recorded bash changes into branch summarization", async () => {
+		const assistant = {
+			...fauxAssistantMessage([fauxToolCall("bash", { command: "echo x > x.ts" })], { stopReason: "toolUse" }),
+		};
+		assistant.content = [{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "echo x > x.ts" } }];
+		const entries: SessionEntry[] = [
+			{ type: "message", id: "a1", parentId: null, timestamp: "", message: assistant },
+			{
+				type: "custom",
+				id: "e1",
+				parentId: "a1",
+				timestamp: "",
+				customType: FILE_EFFECTS_ENTRY_TYPE,
+				data: { toolCallId: "bash-1", toolName: "bash", source: "model", read: [], modified: ["/repo/x.ts"] },
+			},
+		];
+		const result = await generateBranchSummary(entries, {
+			model: createModel(),
+			signal: new AbortController().signal,
+			streamFn: summaryStream("branch summary"),
+			cwd: "/repo",
+		});
+		expect(result.modifiedFiles).toEqual(["x.ts"]);
+		expect(result.summary).toContain("<modified-files>\nx.ts\n</modified-files>");
+	});
+
+	it("reads recorded bash changes while preparing compaction", () => {
+		const assistant = {
+			...fauxAssistantMessage([fauxToolCall("bash", { command: "echo x > x.ts" })], { stopReason: "toolUse" }),
+		};
+		assistant.content = [{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "echo x > x.ts" } }];
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: "",
+				message: { role: "user", content: [{ type: "text", text: "work on x ".repeat(50) }], timestamp: 0 },
+			},
+			{ type: "message", id: "a1", parentId: "u1", timestamp: "", message: assistant },
+			{
+				type: "custom",
+				id: "e1",
+				parentId: "a1",
+				timestamp: "",
+				customType: FILE_EFFECTS_ENTRY_TYPE,
+				data: { toolCallId: "bash-1", toolName: "bash", source: "model", read: [], modified: ["/repo/x.ts"] },
+			},
+			{
+				type: "message",
+				id: "u2",
+				parentId: "e1",
+				timestamp: "",
+				message: { role: "user", content: [{ type: "text", text: "latest" }], timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: "a2",
+				parentId: "u2",
+				timestamp: "",
+				message: fauxAssistantMessage("latest reply"),
+			},
+		];
+		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 }, "/repo");
+		expect(preparation).toBeDefined();
+		expect(preparation && computeFileLists(preparation.fileOps).modifiedFiles).toContain("x.ts");
 	});
 
 	it("puts bash changes into the compaction summary and invalidates related facts", async () => {

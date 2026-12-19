@@ -20,6 +20,41 @@ pi 没有长期记忆库，也不自动从历史中提炼知识。它的记忆�
 
 核心思路是“当前任务够用就好”，不是“记得越久越好”。
 
+## 实现状态（rework/memory）
+
+### 已实现
+
+- **常驻指令可控**：上下文指令按 `ceil(文本字符数 / 4)` 估算 token，包含 `<project_context>` 和每个 `<project_instructions path="...">` 标签；默认预算 6000，可由 `contextInstructionsBudget` 调整。超预算时 `/context` 的 `[Context instructions]` 告警，并列出自身估算超过预算 80% 的单文件。全局和项目指令的相反极性冲突也会告警。领域规则应移到 skill。
+- **压缩可观察**：`/context` 显示当前分支最新及上一次压缩的原因、来源、时间、替换 token、耗时、计费 token、成本和摘要；可再次执行 `/compact` 并比较。`buildCompactionReport()` 提供同一份历史数据。压缩的 usage 和 `elapsedMs` 写入 `CompactionEntry` 并进入统计。
+- **任务事实**：`task_memory` 显式写入目标、约束、验收、进度、阻塞、未解决问题和事实。快照按当前分支存为 `pi.memory.task` custom entry，不参与压缩摘要，新增 `task_state` / `task_facts` 固定区块。
+- **失效规则**：工具调用结束后按 `pi.memory.file-effects` 更新事实；无法确定文件效果时记录 unknown 并把 verified 事实标为 stale；每次组装系统提示前重新检查来源指纹并持久化 stale；`task_memory` 写入后立即重新检查。只有 `verified` 事实会转 stale。
+- **文件追踪**：`pi.memory.file-effects` 记录每次工具调用的读写路径和来源，覆盖 bash 常见写操作、声明了 `fileEffects` 的 MCP/扩展工具、嵌套 `ctx.executeTool()` 和子 agent。无法确定的调用写 `<unknown-files>`，不假设没有修改。压缩、分支摘要和报告读取这些记录。
+- **跨会话记忆**：只支持可编辑的 `.pi/memory.md` 项目说明和 `.pi/memory-suggestions.jsonl` 候选建议。二者仅在项目受信任时加载；建议必须有 `source`、`YYYY-MM-DD` 日期，渲染始终带 `[re-verify]`。
+- **兼容读取**：没有 `version` 的旧 `pi.memory.task` 条目按 v1 读取；无法识别的 custom type 不影响会话加载。
+
+### 固定注入顺序
+
+每次请求的系统提示区块顺序固定为：
+
+`preamble -> tools -> rules -> docs -> addendum -> project_context -> task_state -> task_facts -> project_memory -> skills -> model -> cwd -> customSections`
+
+`task_state`、`task_facts`、`project_memory` 每次都注入；内容为空时输出 `(none)`。只更新其中同名区块时，前面的公共前缀保持不变。
+
+### 会话条目契约
+
+- `pi.memory.task`：当前分支最新的任务状态和事实快照，字段为 `version`、`updatedAt`、`task`、`facts`。
+- `pi.memory.file-effects`：单次工具调用的文件效果，字段为 `toolCallId`、`toolName`、`source`（`model` / `nested` / `agent`）、可选 `agentId` / `parentToolCallId`、`read`、`modified`、可选 `unknown`。
+- 文件回溯窗口的 checkpoint 使用 `pi.git-checkpoint`，字段为 `checkpoint`、`tree`、`baseHead`、`createdAt`、`anchorId`、`worktree`、`scope`，没有占用 `pi.memory.*`，与上述条目无语义重叠。因此保留现有名称，不改名。
+
+### 受信任边界
+
+`.pi/memory.md` 和 `.pi/memory-suggestions.jsonl` 与其他项目资源一样只在项目受信任后读取；它们本身不触发信任提示。项目说明是模型输入，不是已验证事实；建议只是候选，来源变化后必须重新检查。会话 JSONL 也是信任边界，损坏或无法识别的条目被跳过，旧条目降级读取，不能让会话加载失败。
+
+### 明确不做
+
+- 不做全自动长期记忆写入。任务事实只能由主 agent 显式调用 `task_memory` 写入。
+- 不修改安全审批策略、工具执行入口或 subagent 任务协议。
+
 关键源码：
 
 - 上下文文件发现：`packages/coding-agent/src/core/resource-loader.ts`（`loadProjectContextFiles`，候选文件名为 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`）
@@ -151,10 +186,10 @@ pi 没有长期记忆库，也不自动从历史中提炼知识。它的记忆�
 
 不建议把主要精力放在“更大的记忆库”或“模型自动记更多东西”。pi 现有设计的问题不是记得太少，而是关键信息混在会丢失的摘要里，且记忆质量和失效情况不可见。
 
-## 待定问题
+## 已定实现选择
 
-- 任务事实记录按 session、按分支还是按 worktree 持久化？
-- 事实失效由文件监听、写操作前检查，还是每次组装上下文时检查？
-- 哪些事实值得自动从摘要提升，哪些必须显式写入？
-- 常驻指令的 token 预算是固定值还是按上下文窗口比例？
-- 跨会话记忆保存在用户 agent 目录还是项目内，是否允许项目覆盖？
+- 任务事实按当前会话分支持久化为 custom entry，不按 worktree 共享。
+- 失效检查发生在工具调用结束后、`task_memory` 写入后，以及每次组装系统提示前；不依赖文件监听。
+- 事实只由主 agent 显式写入，不从摘要自动提升。
+- 常驻指令使用固定默认预算 6000 token，可配置；不按上下文窗口比例计算。
+- 跨会话记忆保存在项目 `.pi` 下，只在项目受信任时读取，不自动覆盖成不可见记忆。

@@ -118,7 +118,8 @@ function parseFactSource(value: unknown): FactSource | undefined {
 export function parseTaskMemorySnapshot(data: unknown): TaskMemorySnapshot | undefined {
 	if (typeof data !== "object" || data === null) return undefined;
 	const record = data as Record<string, unknown>;
-	if (record.version !== 1) return undefined;
+	// Entries written before the version field existed are still read as v1.
+	if (record.version !== undefined && record.version !== 1) return undefined;
 	const taskRecord =
 		typeof record.task === "object" && record.task !== null ? (record.task as Record<string, unknown>) : {};
 	const rawFacts = Array.isArray(record.facts) ? record.facts : [];

@@ -12,7 +12,7 @@ import {
 	renderTaskState,
 	updateTaskMemory,
 } from "../../src/core/memory/task-memory.ts";
-import type { SessionEntry } from "../../src/core/session-manager.ts";
+import { loadEntriesFromFile, type SessionEntry } from "../../src/core/session-manager.ts";
 
 const tempDirs: string[] = [];
 
@@ -147,5 +147,33 @@ describe("task memory", () => {
 				facts: [{ id: "f2", statement: "claims trust", status: "verified", sources: [] }],
 			})?.facts[0].status,
 		).toBe("unverified");
+	});
+
+	it("reads legacy entries without a version and ignores unknown custom kinds", () => {
+		const entries = [
+			{ type: "session", version: 3, id: "session-1", timestamp: "", cwd: "/repo" },
+			{
+				type: "custom",
+				id: "unknown",
+				parentId: null,
+				timestamp: "",
+				customType: "pi.git-checkpoint",
+				data: { checkpoint: "0123456789abcdef0123456789abcdef01234567" },
+			},
+			{
+				type: "custom",
+				id: "legacy",
+				parentId: "unknown",
+				timestamp: "",
+				customType: "pi.memory.task",
+				data: { task: { constraints: ["legacy constraint"] }, facts: [] },
+			},
+		];
+		const path = join(tempDir(), "session.jsonl");
+		writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+		const branch = loadEntriesFromFile(path) as SessionEntry[];
+		expect(branch).toHaveLength(3);
+		expect(readTaskMemory(branch).task.constraints).toEqual(["legacy constraint"]);
+		expect(readTaskMemory([]).task.constraints).toEqual([]);
 	});
 });
