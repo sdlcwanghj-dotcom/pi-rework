@@ -27,6 +27,13 @@ import {
 	TREE_KEEP_CHOICE,
 	TREE_RESTORE_CHOICE,
 } from "../../src/core/git-rewind.ts";
+import {
+	emptyTaskMemory,
+	readRecordedFileEffects,
+	readTaskMemory,
+	updateTaskMemory,
+	writeTaskMemory,
+} from "../../src/core/memory/task-memory.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, userMsg } from "../utilities.ts";
 import { createHarness, createTestUiContext, type Harness } from "./harness.ts";
@@ -420,6 +427,65 @@ describe("GitFileRewind", () => {
 		expect(trees.some((tree) => tree.includes("notes.txt"))).toBe(true);
 		expect(harness.sessionManager.getLeafEntry()?.type).toBe("message");
 		expect(repoState(harness.tempDir)).toEqual(before);
+	});
+
+	it("records a subdirectory shell write once in absolute coordinates and marks facts stale", async () => {
+		const repo = initRepo();
+		const app = join(repo, "app");
+		mkdirSync(app);
+		writeFileSync(join(app, "out.txt"), "old\n");
+		const harness = await createHarness({
+			useDefaultToolPolicy: true,
+			initialActiveToolNames: ["bash"],
+			cwd: app,
+		});
+		harnesses.push(harness);
+		writeTaskMemory(
+			harness.sessionManager,
+			updateTaskMemory(
+				emptyTaskMemory(),
+				{ addFacts: [{ statement: "out.txt holds the answer", sources: ["out.txt"], verifiedBy: "test" }] },
+				app,
+			),
+		);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo x > out.txt" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("write through the shell");
+
+		const branch = harness.sessionManager.getBranch();
+		const effects = [...readRecordedFileEffects(branch).values()].find((entry) => entry.toolName === "bash");
+		expect(effects?.modified).toContain(join(app, "out.txt"));
+		expect(effects?.modified ?? []).not.toContain(join(app, "app", "out.txt"));
+		const fact = readTaskMemory(branch).facts[0];
+		expect(fact).toMatchObject({ status: "stale" });
+		expect(fact?.staleReason).toContain("bash");
+	});
+
+	it("keeps a subdirectory shell write attributed in worktree-relative coordinates", async () => {
+		const repo = initRepo();
+		const app = join(repo, "app");
+		mkdirSync(app);
+		writeFileSync(join(app, "out.txt"), "old\n");
+		const manager = SessionManager.inMemory(app);
+		const { a1, u2 } = seedConversation(manager);
+		const rewind = new GitFileRewind(app);
+		const fixture = rewindHost(manager, async () => TREE_KEEP_CHOICE);
+
+		manager.branch(a1);
+		await rewind.recordTurnBoundary(fixture.host);
+		await rewind.recordShellWrite(fixture.host, "shell-1");
+		const shell = spawnSync("sh", ["-c", "echo x > out.txt"], { cwd: app, encoding: "utf8" });
+		expect(shell.status).toBe(0);
+		const changed = await rewind.recordShellResult(fixture.host, "shell-1");
+		expect(changed).toEqual([join(app, "out.txt")]);
+
+		const preparation = await rewind.beforeTreeNavigation(fixture.host, u2, a1);
+		expect(preparation.kind).toBe("continue");
+		expect(fixture.prompts[0]).toContain("M app/out.txt");
+		expect(fixture.prompts[0]).not.toContain("Unattributed changes");
 	});
 
 	it("checkpoints before an allowed shell command that may write", async () => {

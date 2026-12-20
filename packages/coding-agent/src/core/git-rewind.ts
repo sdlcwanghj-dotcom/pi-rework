@@ -7,7 +7,7 @@
  * HEAD or changes the user's index.
  */
 
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { resolvePath } from "../utils/paths.ts";
 import type {
 	AgentSettledEvent,
@@ -266,6 +266,11 @@ export class GitFileRewind {
 		}
 	}
 
+	/** Convert a worktree-root-relative path from git into an absolute path. */
+	toAbsolutePath(repo: GitRepository, path: string): string {
+		return resolve(repo.toplevel, ...path.split("/"));
+	}
+
 	/**
 	 * Checkpoint before a write tool changes `path` (failure-recovery baseline) and attribute the
 	 * write to this session so it is not mistaken for an unattributed user change later.
@@ -305,7 +310,9 @@ export class GitFileRewind {
 
 	/**
 	 * Compare the workspace with the tree captured before this shell call and attribute the changed
-	 * paths to the call. The computed paths also let memory mark the exact facts the shell touched.
+	 * paths to the call. The set used for attribution and unattributed-change checks stays
+	 * worktree-root-relative; the returned absolute paths let memory mark the exact facts the shell
+	 * touched, regardless of how deep the session's cwd is in the worktree.
 	 */
 	async recordShellResult(host: GitRewindHost, toolCallId: string): Promise<string[]> {
 		const before = this.pendingShellSnapshots.get(toolCallId);
@@ -315,13 +322,10 @@ export class GitFileRewind {
 		try {
 			const after = await this.store.snapshot(repo);
 			const paths = await this.store.changedPaths(repo, before, after.tree);
-			const scopePrefix = repo.scope === "" ? "" : `${repo.scope}/`;
 			for (const path of paths) {
-				const scoped =
-					scopePrefix === "" ? path : path.startsWith(scopePrefix) ? path.slice(scopePrefix.length) : undefined;
-				if (scoped) this.attributedWrites.add(scoped);
+				if (inScope(path, repo.scope)) this.attributedWrites.add(path);
 			}
-			return paths;
+			return paths.map((path) => this.toAbsolutePath(repo, path));
 		} catch (error) {
 			this.reportError(host, "shell result checkpoint", error);
 			return [];

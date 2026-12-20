@@ -14,7 +14,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname } from "node:path";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -1571,11 +1571,11 @@ export class AgentSession {
 		const definition = this._toolDefinitions.get(toolName)?.definition;
 		const input = typeof args === "object" && args !== null ? (args as Record<string, unknown>) : undefined;
 		const writePath = input ? this._writePath(toolName, input) : undefined;
-		// A git-backed shell snapshot knows the files the command changed. Reported tool paths are
-		// already absolute; shell snapshot paths are relative to the worktree and versioned by git.
+		// A git-backed shell snapshot knows the files the command changed. Its paths are absolute,
+		// converted by GitFileRewind from worktree-root-relative git coordinates.
 		const observed =
 			(toolName === "bash" || toolName === "powershell") && shellPaths.length > 0
-				? { modified: shellPaths.map((path) => resolve(this._cwd, path)) }
+				? { modified: shellPaths }
 				: undefined;
 		const effects = resolveToolFileEffects({
 			toolName,
