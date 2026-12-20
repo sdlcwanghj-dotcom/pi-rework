@@ -668,6 +668,16 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	/** Parameter schema (TypeBox) */
 	parameters: TParams;
 	/**
+	 * What calls of this tool may do, for the default policy. Pi's own tools declare theirs by name;
+	 * an extension declares them here. Absent or empty leaves the policy unable to decide the call.
+	 */
+	capabilities?: readonly ToolCapability[];
+	/**
+	 * Absolute paths a call may read, derived from its validated arguments. The default policy allows
+	 * a read-only tool only when every path is in the workspace and none is a credential path.
+	 */
+	readPaths?: (input: Record<string, unknown>, cwd: string) => readonly string[];
+	/**
 	 * Which files calls of this tool may read or modify. Absent for built-in tools that resolve
 	 * their own effects from arguments; extensions and MCP tools use it to declare paths or that
 	 * their effects are unknown.
@@ -1428,11 +1438,15 @@ export interface ToolCapabilityQuery {
 	toolCallId?: string;
 	/** The call's validated arguments, for a policy that reads a command's text. */
 	input?: Record<string, unknown>;
-	/** Declared for Pi's own tools by name. Empty for a tool's effects the policy does not know. */
+	/**
+	 * Capabilities the tool declares, by name for Pi's own tools or in its definition for an
+	 * extension. Empty for a tool whose effects the policy does not know.
+	 */
 	capabilities: readonly ToolCapability[];
 	/**
-	 * Paths the call names, absolute; for example a file tool's `path` or the files a shell command
-	 * writes. Empty when the call names none the policy can decide.
+	 * Paths the call names, absolute; for example a file tool's `path`, the files a shell command
+	 * writes, or an extension's declared read scope. Empty when the call names none the policy can
+	 * decide.
 	 */
 	paths: readonly string[];
 }

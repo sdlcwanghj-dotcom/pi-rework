@@ -707,6 +707,8 @@ function decideUnknownTool(query: ToolCapabilityQuery, cwd: string): RuleDecisio
 			return confirm("outside.workspace", `${absolute} is outside the workspace`, { path: absolute });
 		return allow("workspace.write", `${query.toolName} writes in the workspace`, { path: absolute });
 	}
+	// Every declared read path was checked above: in the workspace and not a credential path.
+	if (capabilities.includes("read")) return allow("workspace.read", `${query.toolName} only reads in the workspace`);
 	if (query.source === "agent") {
 		return confirm("unknown.agent-tool", `the agent ran ${query.toolName}, whose effects this policy does not know`);
 	}

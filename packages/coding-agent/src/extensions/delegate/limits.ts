@@ -71,6 +71,24 @@ export function resolveScopeRoot(scope: string, cwd: string): string {
 }
 
 /**
+ * Absolute paths a task call may read, for the default policy. A scope that escapes the workspace
+ * stays absolute and outside it, so the policy confirms instead of treating the call as a
+ * workspace read; the task's own scope check runs only after the policy allows the call.
+ */
+export function taskReadPaths(input: Record<string, unknown>, cwd: string): string[] {
+	const tasks = Array.isArray(input.tasks) ? input.tasks : [];
+	const paths: string[] = [];
+	for (const task of tasks) {
+		if (typeof task !== "object" || task === null) continue;
+		const scope = (task as Record<string, unknown>).scope;
+		if (typeof scope !== "string") continue;
+		const trimmed = scope.trim().replace(/\\/g, "/");
+		paths.push(resolvePath(trimmed === "" ? "." : trimmed, cwd));
+	}
+	return paths;
+}
+
+/**
  * Effective budgets for `request`: a positive request value replaces the default; 0 or absent keeps
  * the default. Values cannot raise the defaults.
  */

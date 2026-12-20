@@ -1101,7 +1101,7 @@ export class AgentSession {
 		return undefined;
 	}
 
-	/** Declared capabilities for Pi's own tools. An extension tool declares none, so its calls are decided as unknown. */
+	/** Capabilities Pi's own tools declare by name, or an extension tool declares in its definition. */
 	private _toolCapabilities(toolName: string): readonly ToolCapability[] {
 		switch (toolName) {
 			case "read":
@@ -1117,7 +1117,7 @@ export class AgentSession {
 			case "codemode":
 				return ["execute"];
 			default:
-				return [];
+				return this._toolDefinitions.get(toolName)?.definition.capabilities ?? [];
 		}
 	}
 
@@ -1148,7 +1148,7 @@ export class AgentSession {
 			const cwd = input.cwd;
 			return typeof cwd === "string" ? [resolveToCwd(cwd, this._cwd)] : [this._cwd];
 		}
-		return [];
+		return [...(this._toolDefinitions.get(toolName)?.definition.readPaths?.(input, this._cwd) ?? [])];
 	}
 
 	/** The tool as a hook sees it: its name and registered introspection, with no author hints as policy inputs. */

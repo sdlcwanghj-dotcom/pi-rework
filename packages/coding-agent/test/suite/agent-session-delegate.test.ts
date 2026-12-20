@@ -14,6 +14,7 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionBindings } from "../../src/core/agent-session.ts";
 import type { ToolPolicy } from "../../src/core/extensions/types.ts";
+import { readRecordedFileEffects } from "../../src/core/memory/task-memory.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createDelegateExtension } from "../../src/extensions/delegate/index.ts";
 import { READ_ONLY_TOOLS, resolveScopeRoot, resolveTaskBudget } from "../../src/extensions/delegate/limits.ts";
@@ -224,6 +225,84 @@ describe("read-only delegate", () => {
 		expect(usage[0]?.type === "usage" && usage[0].note).toContain("task 1 completed");
 	});
 
+	it("allows a task in the workspace under the default policy without a UI", async () => {
+		const harness = await delegateHarness({ useDefaultToolPolicy: true });
+		mkdirSync(join(harness.tempDir, "src"), { recursive: true });
+		writeFileSync(join(harness.tempDir, "src", "app.ts"), "export const answer = 42;\n");
+		harness.setResponses([
+			taskCall("."),
+			fauxAssistantMessage([fauxToolCall("read", { path: "src/app.ts" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage(report("The answer is 42.")),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("delegate");
+
+		const result = getToolResult(harness, "task");
+		expect(result.isError).toBe(false);
+		expect(result.nestedCalls?.calls.map((call) => call.name)).toContain("read");
+		expect(
+			harness
+				.eventsOfType("tool_policy_decision")
+				.find((event) => event.toolName === "task" && event.source === "model"),
+		).toMatchObject({ decision: "allow", rule: "workspace.read" });
+	});
+
+	it("denies an out-of-workspace task scope under the default policy without a UI", async () => {
+		const harness = await delegateHarness({ useDefaultToolPolicy: true });
+		harness.setResponses([taskCall("../outside"), fauxAssistantMessage("The task was denied.")]);
+		await harness.session.prompt("delegate");
+
+		const result = getToolResult(harness, "task");
+		expect(result.isError).toBe(true);
+		expect(contentText(result.content)).toContain("denied by default");
+		expect(result.nestedCalls?.calls ?? []).toEqual([]);
+		expect(
+			harness
+				.eventsOfType("tool_policy_decision")
+				.find((event) => event.toolName === "task" && event.source === "model"),
+		).toMatchObject({ decision: "deny", rule: "non-interactive" });
+
+		harness.setResponses([fauxAssistantMessage("The parent continued.")]);
+		await harness.session.prompt("continue");
+		expect(getAssistantTexts(harness).at(-1)).toBe("The parent continued.");
+	});
+
+	it("denies a task scope that is a symlink out of the workspace", async () => {
+		const outsideRoot = mkdtempSync(join(tmpdir(), "pi-delegate-outside-"));
+		sessionRoots.push(outsideRoot);
+		const harness = await delegateHarness({ useDefaultToolPolicy: true });
+		mkdirSync(join(harness.tempDir, "inside"), { recursive: true });
+		symlinkSync(outsideRoot, join(harness.tempDir, "inside", "escape"));
+		harness.setResponses([taskCall("inside/escape"), fauxAssistantMessage("The task was denied.")]);
+		await harness.session.prompt("delegate");
+
+		const result = getToolResult(harness, "task");
+		expect(result.isError).toBe(true);
+		expect(contentText(result.content)).toContain("denied by default");
+		expect(result.nestedCalls?.calls ?? []).toEqual([]);
+	});
+
+	it("asks for confirmation when an out-of-workspace task scope runs interactively", async () => {
+		const harness = await delegateHarness({ useDefaultToolPolicy: true });
+		const prompts: string[] = [];
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				select: async (title) => {
+					prompts.push(title);
+					return "Deny";
+				},
+			}),
+		});
+		harness.setResponses([taskCall("../outside"), fauxAssistantMessage("The task was denied.")]);
+		await harness.session.prompt("delegate");
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("outside the workspace");
+		expect(getToolResult(harness, "task").nestedCalls?.calls ?? []).toEqual([]);
+	});
+
 	it("registers task inactive and starts no child before it is enabled", async () => {
 		const harness = await createHarness({ extensionFactories: [createDelegateExtension()] });
 		harnesses.push(harness);
@@ -395,7 +474,7 @@ describe("read-only delegate", () => {
 	});
 
 	it("does not give the child write or command tools", async () => {
-		const harness = await delegateHarness();
+		const harness = await delegateHarness({ useDefaultToolPolicy: true });
 		mkdirSync(join(harness.tempDir, "inside"), { recursive: true });
 		harness.setResponses([
 			taskCall("inside"),
@@ -414,6 +493,8 @@ describe("read-only delegate", () => {
 		expect(result.nestedCalls?.calls ?? []).toEqual([]);
 		expect(existsSync(join(harness.tempDir, "inside", "new.txt"))).toBe(false);
 		expect(existsSync(join(harness.tempDir, "inside", "bash.txt"))).toBe(false);
+		const effects = [...readRecordedFileEffects(harness.sessionManager.getBranch()).values()];
+		expect(effects.some((effect) => ["write", "edit", "bash", "powershell"].includes(effect.toolName))).toBe(false);
 	});
 
 	it("returns a partial result when the tool-call budget is exhausted", async () => {

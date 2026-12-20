@@ -8,7 +8,7 @@ import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionFactory } from "../../core/extensions/types.ts";
 import { createReadOnlyTools } from "../../core/tools/index.ts";
 import { delegationSection, TASK_GUIDELINES, TASK_SNIPPET } from "./guidance.ts";
-import { DELEGATE_LIMITS } from "./limits.ts";
+import { DELEGATE_LIMITS, taskReadPaths } from "./limits.ts";
 import { renderTaskResults, type TaskResult } from "./report.ts";
 import { ConcurrencyLimiter, runDelegateTask } from "./runner.ts";
 import { prepareTasks, TASK_PARAMETERS } from "./schema.ts";
@@ -25,6 +25,8 @@ export function createDelegateExtension(): ExtensionFactory {
 			promptSnippet: TASK_SNIPPET,
 			promptGuidelines: [...TASK_GUIDELINES],
 			parameters: TASK_PARAMETERS,
+			capabilities: ["read"],
+			readPaths: taskReadPaths,
 			defaultActive: false,
 			execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
 				const tasks = prepareTasks(params, ctx.cwd);
