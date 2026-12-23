@@ -1462,13 +1462,26 @@ export interface ToolApprovalTarget {
 }
 
 /**
+ * Workspace paths whose content a checkpoint taken before the call can bring back, so a person can
+ * undo the call with `/tree`. `delete`: the call removes these paths and everything below them.
+ * `tracked`: the call resets tracked files under these paths to a git version.
+ */
+export interface ToolUndoScope {
+	kind: "delete" | "tracked";
+	/** Absolute paths. */
+	paths: readonly string[];
+}
+
+/**
  * What a permission policy decided, and why. `confirm` asks the human; without one the call is denied.
  * A `deny` with `terminate` also ends the run after the current batch when every call in it denies so.
  * A `confirm` with `target` can be saved as a rule that covers that target only, not every call of the rule.
+ * A `confirm` with `undo` names what a workspace checkpoint can restore; the host may approve it itself
+ * when the checkpoint covers every path.
  */
 export type ToolPolicyDecision =
 	| { decision: "allow"; reason: string; rule?: string; target?: ToolApprovalTarget }
-	| { decision: "confirm"; reason: string; rule?: string; target?: ToolApprovalTarget }
+	| { decision: "confirm"; reason: string; rule?: string; target?: ToolApprovalTarget; undo?: ToolUndoScope }
 	| { decision: "deny"; reason: string; rule?: string; terminate?: boolean };
 
 /** The permission policy of a session. The deterministic default is `createDefaultToolPolicy()` in `core/tool-policy.ts`. */

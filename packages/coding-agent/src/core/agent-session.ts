@@ -68,12 +68,22 @@ import {
 	addUniqueApprovalRule,
 	approvalRuleMatches,
 	approvalRuleRequiresTarget,
-	describeApprovalTarget,
 	removeApprovalRule,
 	type ScopedToolApprovalRule,
 	type ToolApprovalRule,
 	type ToolApprovalScope,
 } from "./approval-rules.ts";
+import {
+	type ApprovalLocale,
+	type ApprovalPromptInput,
+	approvalChoices,
+	approvalLocale,
+	approvalPrompt,
+	globalInstallNote,
+	hostApprovalChoices,
+	hostApprovalPrompt,
+	saveScopeQuestion,
+} from "./approval-summary.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -338,13 +348,15 @@ export type AgentSessionEvent =
 	  };
 
 /**
- * How a confirmation of a tool call was answered. `sandbox` means no one was asked: the shell
- * sandbox bounds what approving the call would have granted.
+ * How a confirmation of a tool call was answered. `sandbox` and `checkpoint` mean no one was
+ * asked: the shell sandbox bounds what approving the call would have granted, or the checkpoint
+ * taken before the call can undo everything it removes.
  */
 export type ToolDecisionApproval =
 	| { kind: "once" }
 	| { kind: "rule"; scope?: ToolApprovalScope }
 	| { kind: "sandbox" }
+	| { kind: "checkpoint" }
 	| { kind: "denied" };
 
 /** Listener function for agent session events */
@@ -640,6 +652,10 @@ export class AgentSession {
 	private _toolSandbox?: ToolSandbox;
 	/** What the policy allowed each running shell call to do beyond the sandbox default, by call id. */
 	private readonly _executionPermits = new Map<string, ToolExecutionPermit>();
+	/** Removes this session's approver of hosts off the sandbox allowlist, at dispose. */
+	private readonly _releaseHostApprover: (() => void) | undefined;
+	/** The answer for each host a sandboxed command tried to reach off the allowlist, shared while pending. */
+	private readonly _blockedHostAnswers = new Map<string, Promise<boolean>>();
 	/** Where each package manager's global install writes, by manager; asked on its first approval prompt. */
 	private readonly _globalInstallPathCache = new Map<string, readonly string[]>();
 	/** Rules the user chose to trust for this session only, alongside the project and global settings lists. */
@@ -712,6 +728,9 @@ export class AgentSession {
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 		this._toolPolicy = config.toolPolicy;
 		this._toolSandbox = config.toolSandbox;
+		this._releaseHostApprover = this._toolSandbox?.onBlockedHost?.((host, port) =>
+			this._approveBlockedHost(host, port),
+		);
 
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
@@ -1290,14 +1309,16 @@ export class AgentSession {
 					...(policyDecision.rule ? { rule: policyDecision.rule } : {}),
 					...(policyDecision.target ? { target: policyDecision.target } : {}),
 				};
+			} else if (await this._checkpointUndoes(toolName, policyDecision)) {
+				approval = { kind: "checkpoint" };
+				decision = {
+					decision: "allow",
+					reason: `${decision.reason} (the checkpoint taken first can undo it with /tree)`,
+					...(policyDecision.rule ? { rule: policyDecision.rule } : {}),
+					...(policyDecision.target ? { target: policyDecision.target } : {}),
+				};
 			} else {
-				decision = await this._confirmToolDecision(
-					tool,
-					input,
-					this._confirmReason(policyDecision),
-					policyDecision.rule,
-					policyDecision.target,
-				);
+				decision = await this._confirmToolDecision(tool, input, policyDecision);
 				approval = this._takeLastApproval();
 			}
 			if (decision.decision === "allow") {
@@ -1406,9 +1427,7 @@ export class AgentSession {
 	 */
 	private _sandboxBounds(toolName: string, rule: string | undefined): boolean {
 		const sandbox = this._toolSandbox;
-		if (sandbox === undefined || (toolName !== "bash" && toolName !== "powershell")) return false;
-		if (this._baseToolsOverride !== undefined) return false;
-		if (this._toolDefinitions.get(toolName)?.definition !== this._baseToolDefinitions.get(toolName)) return false;
+		if (sandbox === undefined || !this._isBuiltInShell(toolName)) return false;
 		if (!this.settingsManager.getSandboxAutoApprove()) return false;
 		if (rule === "shell.unknown-intent") return true;
 		return rule === "dependency.install" && sandbox.defaultNetwork() === "allowlist";
@@ -1481,14 +1500,34 @@ export class AgentSession {
 		return paths;
 	}
 
-	/** The text of an approval prompt; a global install also names the folders approval makes writable. */
-	private _confirmReason(decision: Extract<ToolPolicyDecision, { decision: "confirm" }>): string {
+	/**
+	 * Whether the checkpoint taken before this shell call can undo everything it removes or resets,
+	 * so it runs without asking. Only for Pi's own shell tools (their checkpoint hook runs before
+	 * them) and a policy decision whose undo scope covers the whole command line.
+	 */
+	private async _checkpointUndoes(
+		toolName: string,
+		decision: Extract<ToolPolicyDecision, { decision: "confirm" }>,
+	): Promise<boolean> {
+		if (decision.undo === undefined || (decision.rule !== "delete" && decision.rule !== "git.destructive")) {
+			return false;
+		}
+		if (!this._isBuiltInShell(toolName) || !this.settingsManager.getAutoApproveUndoable()) return false;
+		return this._gitRewind.undoCovers(decision.undo);
+	}
+
+	/** Whether `toolName` is Pi's own bash or powershell tool, not one an extension or SDK put in its place. */
+	private _isBuiltInShell(toolName: string): boolean {
+		if (toolName !== "bash" && toolName !== "powershell") return false;
+		if (this._baseToolsOverride !== undefined) return false;
+		return this._toolDefinitions.get(toolName)?.definition === this._baseToolDefinitions.get(toolName);
+	}
+
+	/** A fact the prompt adds for a global install: the folders approval makes writable. */
+	private _confirmNote(decision: Extract<ToolPolicyDecision, { decision: "confirm" }>): string | undefined {
 		const manager = decision.target?.command;
-		if (decision.rule !== "dependency.install.global" || manager === undefined) return decision.reason;
-		const paths = this._globalInstallPaths(manager);
-		return paths.length === 0
-			? `${decision.reason}\nPi could not find where ${manager} installs; inside the sandbox the install will fail.`
-			: `${decision.reason}\nApproval makes these folders writable for this call: ${paths.join(", ")}`;
+		if (decision.rule !== "dependency.install.global" || manager === undefined) return undefined;
+		return globalInstallNote(manager, this._globalInstallPaths(manager), approvalLocale(process.env));
 	}
 
 	/**
@@ -1498,59 +1537,78 @@ export class AgentSession {
 	private async _confirmToolDecision(
 		tool: PreToolExecuteEvent["tool"],
 		input: Record<string, unknown>,
-		reason: string,
-		policyRule: string | undefined,
-		target: ToolApprovalTarget | undefined,
+		decision: Extract<ToolPolicyDecision, { decision: "confirm" }>,
 	): Promise<ToolPolicyDecision> {
 		if (!this._extensionUIContext || this._extensionMode === "print" || this._extensionMode === "json") {
 			this._lastApproval = undefined;
 			return {
 				decision: "deny",
-				reason: `${reason} (non-interactive run; denied by default)`,
+				reason: `${decision.reason} (non-interactive run; denied by default)`,
 				rule: "non-interactive",
 			};
 		}
-		if (this._toolCallsSequential) return this._askToolDecision(tool.name, input, reason, policyRule, target);
+		if (this._toolCallsSequential) return this._askToolDecision(tool.name, input, decision);
 		const generation = this._confirmGeneration;
 		this.agent.toolExecution = "sequential";
 		try {
-			return await this._askToolDecision(tool.name, input, reason, policyRule, target);
+			return await this._askToolDecision(tool.name, input, decision);
 		} finally {
 			if (generation === this._confirmGeneration) this.agent.toolExecution = "parallel";
 			this._confirmGeneration++;
 		}
 	}
 
+	/**
+	 * Show the plain-language prompt and act on the answer: once, for the rest of the session (as a
+	 * session rule, like Codex's "don't ask again for this command"), saved to settings, or deny.
+	 */
 	private async _askToolDecision(
 		toolName: string,
 		input: Record<string, unknown>,
-		reason: string,
-		policyRule: string | undefined,
-		target: ToolApprovalTarget | undefined,
+		decision: Extract<ToolPolicyDecision, { decision: "confirm" }>,
 	): Promise<ToolPolicyDecision> {
 		this._lastApproval = undefined;
+		const { reason, rule: policyRule, target } = decision;
+		const locale = approvalLocale(process.env);
+		const justification = input.justification;
+		const prompt: ApprovalPromptInput = {
+			toolName,
+			rule: policyRule,
+			target,
+			policyReason: reason,
+			inputSummary: summarizeToolInput(toolName, input),
+			// The tool schema declares a string; anything else is not shown.
+			justification: typeof justification === "string" ? justification : undefined,
+			note: this._confirmNote(decision),
+		};
 		const canSaveRule = policyRule !== undefined && (target !== undefined || !approvalRuleRequiresTarget(policyRule));
-		const options = canSaveRule ? ["Allow once", "Always allow this rule", "Deny"] : ["Allow once", "Deny"];
-		const targetLine = target === undefined ? "" : `\nMatch: ${describeApprovalTarget(target)}`;
-		const choice = await this._extensionUIContext?.select(
-			`${reason}\n\nTool: ${toolName}\nRule: ${policyRule ?? "none"}${targetLine}\n${summarizeToolInput(toolName, input)}`,
-			options,
-			{ blockedKind: "permission" },
-		);
-		if (choice === "Always allow this rule" && policyRule !== undefined && canSaveRule) {
-			const scope = await this._chooseApprovalScope();
-			if (scope !== undefined) {
-				this.addApprovalRule({ rule: policyRule, toolName, ...(target ? { target } : {}) }, scope);
-				this._lastApproval = { kind: "rule", scope };
-				return {
-					decision: "allow",
-					reason: `${reason} (always allowed by a ${scope} rule)`,
-					rule: policyRule,
-					...(target ? { target } : {}),
-				};
-			}
+		const choices = approvalChoices(prompt, canSaveRule, locale);
+		const options = [
+			choices.once,
+			...(choices.session ? [choices.session] : []),
+			...(choices.always ? [choices.always] : []),
+			choices.deny,
+		];
+		const choice = await this._extensionUIContext?.select(approvalPrompt(prompt, locale), options, {
+			blockedKind: "permission",
+		});
+		const savedRule = (scope: ToolApprovalScope): ToolPolicyDecision => {
+			// The session and save answers are offered only when canSaveRule, which requires a rule name.
+			this.addApprovalRule({ rule: policyRule as string, toolName, ...(target ? { target } : {}) }, scope);
+			this._lastApproval = { kind: "rule", scope };
+			return {
+				decision: "allow",
+				reason: `${reason} (always allowed by a ${scope} rule)`,
+				rule: policyRule,
+				...(target ? { target } : {}),
+			};
+		};
+		if (choice !== undefined && choice === choices.session) return savedRule("session");
+		if (choice !== undefined && choice === choices.always) {
+			const scope = await this._chooseApprovalScope(locale);
+			if (scope !== undefined) return savedRule(scope);
 		}
-		if (choice === "Allow once" || choice === "Always allow this rule") {
+		if (choice === choices.once || (choice !== undefined && choice === choices.always)) {
 			this._lastApproval = { kind: "once" };
 			return {
 				decision: "allow",
@@ -1563,6 +1621,35 @@ export class AgentSession {
 		return { decision: "deny", reason: `${reason} (denied)`, rule: "human" };
 	}
 
+	/**
+	 * Ask once per session whether sandboxed commands may reach a host off the allowlist. The
+	 * connection waits; later connections to the host share the answer, so a retrying installer does
+	 * not ask again. Without a person to ask, the host is refused.
+	 */
+	private _approveBlockedHost(host: string, port: number): Promise<boolean> {
+		const key = host.toLowerCase();
+		let answer = this._blockedHostAnswers.get(key);
+		if (answer === undefined) {
+			answer = this._askBlockedHost(key, port);
+			this._blockedHostAnswers.set(key, answer);
+		}
+		return answer;
+	}
+
+	private async _askBlockedHost(host: string, port: number): Promise<boolean> {
+		if (!this._extensionUIContext || this._extensionMode === "print" || this._extensionMode === "json") return false;
+		const locale = approvalLocale(process.env);
+		const choices = hostApprovalChoices(host, locale);
+		const choice = await this._extensionUIContext.select(
+			hostApprovalPrompt(host, port, locale),
+			[choices.allow, choices.deny],
+			{ blockedKind: "permission" },
+		);
+		const allowed = choice === choices.allow;
+		this.sessionManager.appendCustomEntry("sandbox_host_decision", { host, port, allowed });
+		return allowed;
+	}
+
 	/** Take and clear how the last confirmation was answered. */
 	private _takeLastApproval(): ToolDecisionApproval | undefined {
 		const approval = this._lastApproval;
@@ -1570,28 +1657,13 @@ export class AgentSession {
 		return approval;
 	}
 
-	/** Ask where a saved rule lives; project is unavailable while the project is untrusted. */
-	private async _chooseApprovalScope(): Promise<ToolApprovalScope | undefined> {
-		if (!this.settingsManager.isProjectTrusted()) {
-			const scope = await this._extensionUIContext?.select(
-				"Save this approval rule for this session or globally?",
-				["Session", "Global"],
-				{ blockedKind: "permission" },
-			);
-			return scope === "Session" ? "session" : scope === "Global" ? "global" : undefined;
-		}
-		const scope = await this._extensionUIContext?.select(
-			"Save this approval rule for:",
-			["Session", "Project", "Global"],
-			{ blockedKind: "permission" },
-		);
-		return scope === "Session"
-			? "session"
-			: scope === "Project"
-				? "project"
-				: scope === "Global"
-					? "global"
-					: undefined;
+	/** Ask where a rule saved beyond the session lives; project is unavailable while the project is untrusted. */
+	private async _chooseApprovalScope(locale: ApprovalLocale): Promise<ToolApprovalScope | undefined> {
+		const question = saveScopeQuestion(this.settingsManager.isProjectTrusted(), locale);
+		const options = [...(question.project ? [question.project] : []), question.global];
+		const answer = await this._extensionUIContext?.select(question.title, options, { blockedKind: "permission" });
+		if (answer !== undefined && answer === question.project) return "project";
+		return answer === question.global ? "global" : undefined;
 	}
 
 	/**
@@ -2413,6 +2485,7 @@ export class AgentSession {
 			this._cacheWarmer.onWarmed = undefined;
 			this._cacheWarmer.cancel();
 		}
+		this._releaseHostApprover?.();
 		cleanupSessionResources(this.sessionId);
 	}
 

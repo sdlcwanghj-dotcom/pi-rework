@@ -1115,6 +1115,12 @@ export class SettingsManager {
 		return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
 	}
 
+	/** Whether shell calls a workspace checkpoint can undo run without asking. Global only. */
+	getAutoApproveUndoable(): boolean {
+		const value = this.globalSettings.autoApproveUndoable;
+		return typeof value === "boolean" ? value : SETTINGS_DEFAULTS.autoApproveUndoable;
+	}
+
 	/** Credential variables passed to every sandboxed shell call. Global only: a project cannot add to it. */
 	getSandboxPassEnv(): readonly string[] {
 		const value = this.globalSettings.sandbox?.passEnv;

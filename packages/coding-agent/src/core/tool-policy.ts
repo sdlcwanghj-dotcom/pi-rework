@@ -17,6 +17,7 @@ import type {
 	ToolCapabilityQuery,
 	ToolPolicy,
 	ToolPolicyDecision,
+	ToolUndoScope,
 } from "./extensions/types.ts";
 
 /** The settings of the default policy. The host passes the session's working directory. */
@@ -279,8 +280,13 @@ function allow(rule: ToolPolicyRule, reason: string, target?: ToolApprovalTarget
 	return { decision: "allow", reason, rule, ...(target ? { target } : {}) };
 }
 
-function confirm(rule: ToolPolicyRule, reason: string, target?: ToolApprovalTarget): RuleDecision {
-	return { decision: "confirm", reason, rule, ...(target ? { target } : {}) };
+function confirm(
+	rule: ToolPolicyRule,
+	reason: string,
+	target?: ToolApprovalTarget,
+	undo?: ToolUndoScope,
+): RuleDecision {
+	return { decision: "confirm", reason, rule, ...(target ? { target } : {}), ...(undo ? { undo } : {}) };
 }
 
 function decideFileRead(query: ToolCapabilityQuery, cwd: string, input: Record<string, unknown>): ToolPolicyDecision {
@@ -329,7 +335,13 @@ function decideShellText(text: string, cwd: string, reasonSuffix: string): RuleD
 		decisions.push(confirm("credentials.env", `the command reads ${credential}, a credential${reasonSuffix}`));
 	const decided = strongest(decisions);
 	// A specific risk is more useful than "unknown intent" even when the line also hides input.
-	if (decided !== undefined && decided.decision !== "allow") return decided;
+	if (decided !== undefined && decided.decision !== "allow") {
+		const undoable = decisions.every((decision) => decision === decided || decision.decision === "allow");
+		// Undo covers only the deciding command; another risky part, or input the policy cannot
+		// resolve, could do what no checkpoint restores.
+		if (undoable && !parsed.unreliable && !parsedHasUnresolvedInput(parsed)) return decided;
+		return withoutUndo(decided);
+	}
 	if (parsedHasUnresolvedInput(parsed)) {
 		return confirm(
 			"shell.unknown-intent",
@@ -346,6 +358,29 @@ function decideShellText(text: string, cwd: string, reasonSuffix: string): RuleD
 		decided ??
 		confirm("shell.unknown-intent", `the command has no readable program: ${summarize(text)}${reasonSuffix}`)
 	);
+}
+
+/** A decision without its undo scope, for a line that does more than the command the scope describes. */
+function withoutUndo(decision: RuleDecision): RuleDecision {
+	if (decision.decision !== "confirm" || decision.undo === undefined) return decision;
+	const { undo: _undo, ...rest } = decision;
+	return rest;
+}
+
+/**
+ * Workspace paths a command names literally, absolute; undefined when one is outside the workspace
+ * or is a pattern or expansion the policy cannot resolve to exact paths.
+ */
+function literalWorkspacePaths(words: readonly string[], cwd: string): string[] | undefined {
+	if (words.length === 0) return undefined;
+	const paths: string[] = [];
+	for (const word of words) {
+		if (/[*?[\]{}$`~]/.test(word) || word.startsWith(":")) return undefined;
+		const absolute = canonicalForPolicy(word, cwd);
+		if (outsideWorkspace(absolute, cwd)) return undefined;
+		paths.push(absolute);
+	}
+	return paths;
 }
 
 /** True when a word holds a parameter or command expansion whose result decides what the command reads. */
@@ -491,19 +526,24 @@ function decideProgram(name: string, args: readonly string[], cwd: string, reaso
 		});
 	}
 	if (base === "rm" || base === "rmdir" || base === "shred" || base === "unlink" || base === "rd") {
-		const deleted = args.findLast((arg) => !arg.startsWith("-") && !isAssignment(arg));
+		const operands = args.filter((arg) => !arg.startsWith("-") && !isAssignment(arg));
+		const deleted = operands.at(-1);
 		const deleteTarget = deleted === undefined ? undefined : canonicalForPolicy(deleted, cwd);
-		return outside
-			? confirm(
-					"delete",
-					`the command deletes ${outside}, outside the workspace${reasonSuffix}`,
-					deleteTarget ? { path: deleteTarget } : undefined,
-				)
-			: confirm(
-					"delete",
-					`the command deletes files: ${shown}${reasonSuffix}`,
-					deleteTarget ? { path: deleteTarget } : undefined,
-				);
+		if (outside) {
+			return confirm(
+				"delete",
+				`the command deletes ${outside}, outside the workspace${reasonSuffix}`,
+				deleteTarget ? { path: deleteTarget } : undefined,
+			);
+		}
+		// shred overwrites before it deletes; its effect is the same loss, and a checkpoint still restores it.
+		const paths = literalWorkspacePaths(operands, cwd);
+		return confirm(
+			"delete",
+			`the command deletes files: ${shown}${reasonSuffix}`,
+			deleteTarget ? { path: deleteTarget } : undefined,
+			paths === undefined ? undefined : { kind: "delete", paths },
+		);
 	}
 	if (base === "git") return decideGit(args, cwd, reasonSuffix);
 	if (
@@ -606,9 +646,12 @@ function decideGit(args: readonly string[], cwd: string, reasonSuffix: string): 
 	const target: ToolApprovalTarget = { command: "git" };
 	if (subcommand === undefined) return allow("workspace.read", "git with no subcommand");
 	if (GIT_CHANGES.has(subcommand)) {
-		return confirm("git.destructive", `the command changes working files or history: ${shown}${reasonSuffix}`, {
-			command: "git",
-		});
+		return confirm(
+			"git.destructive",
+			`the command changes working files or history: ${shown}${reasonSuffix}`,
+			{ command: "git" },
+			gitUndo(subcommand, rest, cwd),
+		);
 	}
 	if (subcommand === "reset" && rest.some((arg) => arg === "--hard" || arg === "--merge" || arg === "--keep")) {
 		return confirm("git.destructive", `the command discards changes: ${shown}${reasonSuffix}`, { command: "git" });
@@ -684,6 +727,36 @@ function decideGit(args: readonly string[], cwd: string, reasonSuffix: string): 
 		});
 	}
 	return allow("workspace.read", `the command reads git state in the workspace${reasonSuffix}`);
+}
+
+/**
+ * What a checkpoint can undo of a git command that only rewrites working files: `git restore
+ * <paths>` and `git checkout -- <paths>`. Taking files from another commit can overwrite an
+ * untracked file, so it needs the deletion check; other subcommands move refs, which no
+ * checkpoint restores.
+ */
+function gitUndo(subcommand: string, rest: readonly string[], cwd: string): ToolUndoScope | undefined {
+	if (subcommand === "checkout") {
+		if (rest[0] !== "--") return undefined;
+		const paths = literalWorkspacePaths(rest.slice(1), cwd);
+		return paths === undefined ? undefined : { kind: "tracked", paths };
+	}
+	if (subcommand !== "restore") return undefined;
+	const operands: string[] = [];
+	let fromCommit = false;
+	for (let index = 0; index < rest.length; index++) {
+		const arg = rest[index] as string;
+		if (arg === "-s" || arg === "--source") {
+			fromCommit = true;
+			index++;
+		} else if (arg.startsWith("--source=") || (arg.startsWith("-s") && arg.length > 2)) fromCommit = true;
+		else if (arg === "--") operands.push(...rest.slice(index + 1));
+		else if (!arg.startsWith("-")) operands.push(arg);
+		if (arg === "--") break;
+	}
+	const paths = literalWorkspacePaths(operands, cwd);
+	if (paths === undefined) return undefined;
+	return { kind: fromCommit ? "delete" : "tracked", paths };
 }
 
 /** A tool that is not one of Pi's file or shell tools: decide by its paths, then its capabilities. */

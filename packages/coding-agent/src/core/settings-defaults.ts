@@ -63,6 +63,7 @@ export const SETTINGS_DEFAULTS = {
 		mode: "on",
 		inlineBudget: 0,
 	},
+	autoApproveUndoable: true,
 	sandbox: {
 		autoApprove: true,
 		// Package registries' download hosts only: their upload endpoints live on other hosts.

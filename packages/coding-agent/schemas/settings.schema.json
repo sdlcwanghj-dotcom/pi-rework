@@ -744,6 +744,11 @@
       },
       "description": "Global setting only."
     },
+    "autoApproveUndoable": {
+      "type": "boolean",
+      "description": "Run deletes and git restores of workspace files without asking when the checkpoint taken first can restore everything they remove. Global setting only.",
+      "default": true
+    },
     "sessionDir": {
       "type": "string",
       "description": "Custom session storage directory, in the same format as the --session-dir CLI flag."

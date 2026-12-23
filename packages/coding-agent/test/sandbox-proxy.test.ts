@@ -62,6 +62,27 @@ describe("startSandboxProxy", () => {
 		}
 	});
 
+	it("asks about an unlisted host on an allowed port, and refuses it when the answer is no", async () => {
+		const asked: string[] = [];
+		const proxy = await startSandboxProxy(
+			"tcp",
+			() => [],
+			async (host, port) => {
+				asked.push(`${host}:${port}`);
+				return host === "localhost";
+			},
+		);
+		try {
+			expect(await connectThrough(proxy, "unlisted.invalid:443")).toContain("not in the network allowlist");
+			// Allowed: the proxy tries the host, so the answer is no longer the allowlist refusal.
+			expect(await connectThrough(proxy, "localhost:443")).not.toContain("not in the network allowlist");
+			expect(await connectThrough(proxy, "localhost:22")).toContain("port 22");
+			expect(asked).toEqual(["unlisted.invalid:443", "localhost:443"]);
+		} finally {
+			proxy.close();
+		}
+	});
+
 	it("refuses a plain HTTP request to an unlisted host", async () => {
 		const proxy = await startSandboxProxy("tcp", () => []);
 		try {

@@ -18,6 +18,7 @@ import type {
 	InputEventResult,
 	PreToolMayWriteEvent,
 	PreToolWriteEvent,
+	ToolUndoScope,
 } from "./extensions/types.ts";
 import {
 	canonicalPathWithMissing,
@@ -330,6 +331,25 @@ export class GitFileRewind {
 			this.reportError(host, "shell result checkpoint", error);
 			return [];
 		}
+	}
+
+	/**
+	 * Whether the checkpoint taken before a shell call can bring back everything `undo` removes or
+	 * resets, so the call can run without asking. Outside a git worktree nothing is covered.
+	 */
+	async undoCovers(undo: ToolUndoScope): Promise<boolean> {
+		const repo = await this.getRepository();
+		if (!repo) return false;
+		const paths: string[] = [];
+		for (const path of undo.paths) {
+			const relativePath = relative(repo.toplevel, canonicalPathWithMissing(path));
+			if (relativePath.startsWith("..") || isAbsolute(relativePath)) return false;
+			paths.push(relativePath.replace(/\\/g, "/"));
+		}
+		// Resetting tracked files loses only their working copy, which every snapshot captures.
+		if (undo.kind === "tracked") return paths.every((path) => path === repo.scope || inScope(path, repo.scope));
+		const lost = await this.store.uncapturedPaths(repo, paths);
+		return lost !== undefined && lost.length === 0;
 	}
 
 	/** Drop a shell call's captured tree when the call ends without reporting a result. */

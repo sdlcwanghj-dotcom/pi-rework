@@ -604,3 +604,104 @@ describe("GitFileRewind", () => {
 		expect(readGitCheckpointEntries(manager.getEntries())).toEqual([]);
 	});
 });
+
+describe("undo coverage", () => {
+	function repoWithFiles(): string {
+		const dir = initRepo();
+		writeFileSync(join(dir, ".gitignore"), ".env\nnode_modules/\ndist/\n");
+		mkdirSync(join(dir, "app", "node_modules", "left-pad"), { recursive: true });
+		mkdirSync(join(dir, "app", "dist"), { recursive: true });
+		writeFileSync(join(dir, "app", "main.ts"), "export {};\n");
+		writeFileSync(join(dir, "app", "notes.md"), "untracked notes\n");
+		writeFileSync(join(dir, "app", "node_modules", "left-pad", "index.js"), "module.exports = 1;\n");
+		writeFileSync(join(dir, "app", "dist", "main.js"), "built\n");
+		git(dir, ["add", ".gitignore", "app/main.ts"]);
+		git(dir, ["commit", "-m", "app"]);
+		return dir;
+	}
+
+	it("finds the files a deletion would lose: ignored and secret-looking ones, not regenerated output", async () => {
+		const dir = repoWithFiles();
+		const store = new GitCheckpointStore();
+		const repo = await store.resolveRepository(dir);
+		if (!repo) throw new Error("expected a repository");
+		expect(await store.uncapturedPaths(repo, ["app"])).toEqual([]);
+		writeFileSync(join(dir, "app", ".env"), "TOKEN=x\n");
+		writeFileSync(join(dir, "app", "server.pem"), "key\n");
+		expect((await store.uncapturedPaths(repo, ["app"]))?.sort()).toEqual(["app/.env", "app/server.pem"]);
+		expect(await store.uncapturedPaths(repo, ["app/main.ts", "app/dist"])).toEqual([]);
+	});
+
+	it("covers nothing outside the session's subtree or outside a worktree", async () => {
+		const dir = repoWithFiles();
+		const store = new GitCheckpointStore();
+		const sub = await store.resolveRepository(join(dir, "app"));
+		if (!sub) throw new Error("expected a repository");
+		expect(await store.uncapturedPaths(sub, ["README.md"])).toBeUndefined();
+		const rewind = new GitFileRewind(join(dir, "app"));
+		expect(await rewind.undoCovers({ kind: "tracked", paths: [join(dir, "app", "main.ts")] })).toBe(true);
+		expect(await rewind.undoCovers({ kind: "tracked", paths: [join(dir, "README.md")] })).toBe(false);
+		const plain = tempDir("pi-no-git-");
+		expect(await new GitFileRewind(plain).undoCovers({ kind: "delete", paths: [join(plain, "a")] })).toBe(false);
+	});
+
+	it("runs a workspace delete the checkpoint can undo without asking, and asks for one it cannot", async () => {
+		const harness = await createHarness({ useDefaultToolPolicy: true, initialActiveToolNames: ["bash"] });
+		harnesses.push(harness);
+		const dir = harness.tempDir;
+		git(dir, ["init", "-b", "main"]);
+		git(dir, ["config", "user.name", "Pi Test"]);
+		git(dir, ["config", "user.email", "pi-test@example.com"]);
+		writeFileSync(join(dir, ".gitignore"), ".env\n");
+		writeFileSync(join(dir, "notes.md"), "notes\n");
+		writeFileSync(join(dir, ".env"), "TOKEN=x\n");
+		git(dir, ["add", ".gitignore", "notes.md"]);
+		git(dir, ["commit", "-m", "initial"]);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "rm notes.md" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "rm .env" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "rm -f notes.md && curl https://example.com" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("clean up");
+
+		const decisions = harness.eventsOfType("tool_policy_decision");
+		expect(decisions.map(({ decision, rule, approval }) => [decision, rule, approval?.kind])).toEqual([
+			["allow", "delete", "checkpoint"],
+			// Ignored by git, so no checkpoint holds it: a person must decide.
+			["deny", "non-interactive", undefined],
+			// The delete is undoable, but the line also reaches the network.
+			["deny", "non-interactive", undefined],
+		]);
+		expect(existsSync(join(dir, "notes.md"))).toBe(false);
+		expect(existsSync(join(dir, ".env"))).toBe(true);
+		const trees = readGitCheckpointEntries(harness.sessionManager.getEntries()).map((item) =>
+			git(dir, ["ls-tree", "-r", "--name-only", item.record.tree]),
+		);
+		// The checkpoint taken before the delete still holds the file, so /tree can bring it back.
+		expect(trees.some((tree) => tree.includes("notes.md"))).toBe(true);
+	});
+
+	it("asks again when autoApproveUndoable is off", async () => {
+		const harness = await createHarness({
+			useDefaultToolPolicy: true,
+			initialActiveToolNames: ["bash"],
+			settings: { autoApproveUndoable: false },
+		});
+		harnesses.push(harness);
+		git(harness.tempDir, ["init", "-b", "main"]);
+		writeFileSync(join(harness.tempDir, "notes.md"), "notes\n");
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "rm notes.md" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("clean up");
+		expect(harness.eventsOfType("tool_policy_decision")).toMatchObject([
+			{ decision: "deny", rule: "non-interactive" },
+		]);
+		expect(existsSync(join(harness.tempDir, "notes.md"))).toBe(true);
+	});
+});

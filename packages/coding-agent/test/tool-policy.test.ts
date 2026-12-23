@@ -127,6 +127,29 @@ describe("default tool policy", () => {
 		}
 	});
 
+	it("names what a checkpoint can undo only for a command line that does nothing else risky", () => {
+		const undoOf = (command: string) => {
+			const decision = decide(query("bash", { command }));
+			return decision.decision === "confirm" ? decision.undo : undefined;
+		};
+		expect(undoOf("rm -rf build notes.md")).toEqual({ kind: "delete", paths: [path("build"), path("notes.md")] });
+		expect(undoOf("git restore src/a.ts")).toEqual({ kind: "tracked", paths: [path("src", "a.ts")] });
+		expect(undoOf("git restore --source HEAD~1 src/a.ts")).toEqual({ kind: "delete", paths: [path("src", "a.ts")] });
+		expect(undoOf("git checkout -- src")).toEqual({ kind: "tracked", paths: [path("src")] });
+		for (const command of [
+			"rm -rf build && curl https://example.com",
+			"rm *.log",
+			"rm $TARGET",
+			"rm /etc/hosts",
+			"rm a; rm b",
+			"git checkout main",
+			"git reset --hard",
+			"git restore :/",
+		]) {
+			expect(undoOf(command), command).toBeUndefined();
+		}
+	});
+
 	it("asks before sudo, permission changes, deletes, and destructive git", () => {
 		expect(decide(query("bash", { command: "sudo apt-get update" }))).toMatchObject({ decision: "confirm" });
 		expect(decide(query("bash", { command: "chmod 777 ./run.sh" }))).toMatchObject({

@@ -22,16 +22,22 @@ export interface SandboxProxy {
 /** Ports a sandboxed command may reach on an allowlisted host. */
 const ALLOWED_PORTS = new Set([80, 443]);
 
+/** Asks whether a host that is not on the allowlist may be reached; resolves false to refuse it. */
+export type SandboxHostApprover = (host: string, port: number) => Promise<boolean>;
+
 /**
  * Start the proxy and resolve once it listens. `allowedHosts` is read on every connection, so a
- * settings change applies to the next request.
+ * settings change applies to the next request. A host not on the list is put to `askHost` (on an
+ * allowed port only); the connection waits for the answer.
  */
 export async function startSandboxProxy(
 	kind: SandboxProxyEndpoint["kind"],
 	allowedHosts: () => readonly string[],
+	askHost: SandboxHostApprover = async () => false,
 ): Promise<SandboxProxy> {
-	const server = createServer((request, response) => forwardHttp(request, response, allowedHosts()));
-	server.on("connect", (request: IncomingMessage, client: Duplex) => tunnel(request, client, allowedHosts()));
+	const gate: Gate = { allowedHosts, askHost };
+	const server = createServer((request, response) => void forwardHttp(request, response, gate));
+	server.on("connect", (request: IncomingMessage, client: Duplex) => void tunnel(request, client, gate));
 	server.on("clientError", (_error, socket) => socket.destroy());
 	const listening = new Promise<void>((resolve, reject) => {
 		server.once("listening", resolve);
@@ -74,10 +80,16 @@ export function sandboxHostAllowed(host: string, allowed: readonly string[]): bo
 	return false;
 }
 
+/** What decides a connection: the allowlist, then the person for a host not on it. */
+interface Gate {
+	allowedHosts: () => readonly string[];
+	askHost: SandboxHostApprover;
+}
+
 /** HTTPS and other TLS traffic: `CONNECT host:port`, then a byte tunnel. */
-function tunnel(request: IncomingMessage, client: Duplex, allowed: readonly string[]): void {
+async function tunnel(request: IncomingMessage, client: Duplex, gate: Gate): Promise<void> {
 	const target = parseAuthority(request.url ?? "");
-	const refusal = target === undefined ? "the CONNECT target is not host:port" : refuse(target, allowed);
+	const refusal = target === undefined ? "the CONNECT target is not host:port" : await decide(target, gate);
 	if (refusal !== undefined || target === undefined) {
 		client.end(
 			`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${refusal ?? "refused"}\n`,
@@ -94,7 +106,7 @@ function tunnel(request: IncomingMessage, client: Duplex, allowed: readonly stri
 }
 
 /** Plain HTTP: the request names an absolute URL, which the proxy forwards. */
-function forwardHttp(request: IncomingMessage, response: ServerResponse, allowed: readonly string[]): void {
+async function forwardHttp(request: IncomingMessage, response: ServerResponse, gate: Gate): Promise<void> {
 	let url: URL | undefined;
 	try {
 		url = new URL(request.url ?? "");
@@ -105,7 +117,7 @@ function forwardHttp(request: IncomingMessage, response: ServerResponse, allowed
 		url === undefined || url.protocol !== "http:"
 			? undefined
 			: { host: url.hostname.replace(/^\[|\]$/g, ""), port: url.port === "" ? 80 : Number(url.port) };
-	const refusal = target === undefined ? "the proxy forwards only absolute http:// URLs" : refuse(target, allowed);
+	const refusal = target === undefined ? "the proxy forwards only absolute http:// URLs" : await decide(target, gate);
 	if (refusal !== undefined || url === undefined || target === undefined) {
 		response.writeHead(403, { "Content-Type": "text/plain", Connection: "close" });
 		response.end(`${refusal ?? "refused"}\n`);
@@ -129,6 +141,17 @@ function forwardHttp(request: IncomingMessage, response: ServerResponse, allowed
 	);
 	upstream.on("error", () => response.destroy());
 	request.pipe(upstream);
+}
+
+/** Why a target is refused, after asking about a host not on the list; undefined when allowed. */
+async function decide(target: { host: string; port: number }, gate: Gate): Promise<string | undefined> {
+	const refusal = refuse(target, gate.allowedHosts());
+	if (refusal === undefined || !ALLOWED_PORTS.has(target.port)) return refusal;
+	try {
+		return (await gate.askHost(target.host, target.port)) ? undefined : refusal;
+	} catch {
+		return refusal;
+	}
 }
 
 /** Why a target is refused, in words the command's output shows to the model; undefined when allowed. */

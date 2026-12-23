@@ -42,6 +42,12 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
+	justification: Type.Optional(
+		Type.String({
+			description:
+				"One plain sentence for a non-technical user on why this command is needed. Shown, marked unverified, when the command needs the user's approval.",
+		}),
+	),
 });
 
 export const bashToolSystemPromptContribution = {

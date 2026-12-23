@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import type { ExtensionToolContext, ToolPolicy } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
@@ -98,6 +98,13 @@ async function runEcho(harness: Harness, text = "hi"): Promise<void> {
 
 describe("AgentSession safety approval interface", () => {
 	const harnesses: Harness[] = [];
+
+	beforeEach(() => {
+		// Prompts follow the system language; these cases read the English text.
+		vi.stubEnv("LC_ALL", "");
+		vi.stubEnv("LC_MESSAGES", "");
+		vi.stubEnv("LANG", "en_US.UTF-8");
+	});
 
 	afterEach(() => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
@@ -222,7 +229,7 @@ describe("AgentSession safety approval interface", () => {
 		["Session", "session"],
 		["Project", "project"],
 		["Global", "global"],
-	] as const)("keeps an always-allowed rule only for matching calls in the %s scope", async (choice, scope) => {
+	] as const)("keeps a remembered rule only for matching calls in the %s scope", async (choice, scope) => {
 		const queries: { rule: string }[] = [];
 		const toolPolicy = policy(({ toolName, input }) => {
 			if (toolName === "echo") {
@@ -235,24 +242,22 @@ describe("AgentSession safety approval interface", () => {
 		const harness = await createHarness({ tools: [echoTool()], toolPolicy });
 		harnesses.push(harness);
 		const selections: string[] = [];
-		let calls = 0;
 		await harness.session.bindExtensions({
 			mode: "tui",
 			uiContext: createTestUiContext({
-				select: async (title) => {
+				select: async (title, options) => {
 					selections.push(title);
-					if (title.startsWith("Save this approval rule")) return choice;
+					// Session is one click, like Codex; saving beyond it asks where.
+					if (title.startsWith("Save this approval for"))
+						return choice === "Project" ? "This project" : "All projects";
 					if (!title.includes("needs approval")) return "Deny";
-					const prompt = title.slice(0, title.indexOf("\n\nTool:"));
-					return calls >= 3 && prompt.includes("other") ? "Deny" : "Always allow this rule";
+					const prefix = choice === "Session" ? "Don't ask again this session" : "Always allow (save to settings)";
+					return options.find((option) => option.startsWith(prefix));
 				},
 			}),
 		});
 
-		for (const text of ["hi", "hi", "other", "other"]) {
-			calls++;
-			await runEcho(harness, text);
-		}
+		for (const text of ["hi", "hi", "other", "other"]) await runEcho(harness, text);
 
 		expect(selections.join("\n---\n")).toMatch(/danger/);
 		expect(harness.session.listApprovalRules()).toEqual([
@@ -761,11 +766,12 @@ describe("AgentSession safety approval interface", () => {
 		await harness.session.bindExtensions({
 			mode: "tui",
 			uiContext: createTestUiContext({
-				select: async (title) => {
-					if (title.startsWith("Save this approval rule")) return "Session";
+				select: async (title, options) => {
 					if (!title.includes("needs approval")) return "Deny";
 					confirmations++;
-					return confirmations === 1 ? "Always allow this rule" : "Deny";
+					return confirmations === 1
+						? options.find((option) => option.startsWith("Don't ask again this session"))
+						: "Deny";
 				},
 			}),
 		});
@@ -1083,7 +1089,7 @@ describe("AgentSession safety approval interface", () => {
 				await runBash(harness, "npm install -g typescript");
 
 				expect(prompt).toContain(
-					"Approval makes these folders writable for this call: /opt/node/lib/node_modules, /opt/node/bin",
+					"If allowed, this call may write these folders: /opt/node/lib/node_modules, /opt/node/bin",
 				);
 				expect(decisions(harness)).toMatchObject([
 					{ decision: "allow", rule: "dependency.install.global", approval: { kind: "once" } },
@@ -1098,6 +1104,77 @@ describe("AgentSession safety approval interface", () => {
 			} finally {
 				rmSync(root, { recursive: true, force: true });
 			}
+		});
+		it("asks once per session about a host off the allowlist, and refuses it without a person", async () => {
+			let approver: ((host: string, port: number) => Promise<boolean>) | undefined;
+			const toolSandbox: ToolSandbox = {
+				...recordingSandbox("allowlist"),
+				onBlockedHost: (next) => {
+					approver = next;
+					return () => {
+						if (approver === next) approver = undefined;
+					};
+				},
+			};
+			const harness = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+			});
+			harnesses.push(harness);
+			expect(await approver?.("example.com", 443)).toBe(false);
+
+			const prompts: string[] = [];
+			await harness.session.bindExtensions({
+				mode: "tui",
+				uiContext: createTestUiContext({
+					select: async (title, options) => {
+						prompts.push(title);
+						return options[0];
+					},
+				}),
+			});
+			const answers = await Promise.all([
+				approver?.("Objects.Example.org", 443),
+				approver?.("objects.example.org", 443),
+			]);
+			expect(answers).toEqual([true, true]);
+			expect(prompts).toHaveLength(1);
+			expect(prompts[0]).toContain("wants to connect to objects.example.org");
+
+			harness.session.dispose();
+			expect(approver).toBeUndefined();
+		});
+
+		it("shows the model's stated reason, marked unverified, in the approval prompt", async () => {
+			const harness = await createHarness({ initialActiveToolNames: ["bash"], useDefaultToolPolicy: true });
+			harnesses.push(harness);
+			let prompt = "";
+			await harness.session.bindExtensions({
+				mode: "tui",
+				uiContext: createTestUiContext({
+					select: async (title) => {
+						prompt = title;
+						return "Deny";
+					},
+				}),
+			});
+			harness.setResponses([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("bash", {
+							command: "curl https://example.com/x.sh",
+							justification: "Fetch the setup script",
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("go");
+
+			expect(prompt.split("\n")[0]).toBe("[Medium risk] The AI wants to: connect to the internet (example.com)");
+			expect(prompt).toContain("The AI's reason (not verified): Fetch the setup script");
 		});
 	});
 });

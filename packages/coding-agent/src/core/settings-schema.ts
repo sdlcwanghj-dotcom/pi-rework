@@ -463,6 +463,13 @@ export const SettingsSchema = Type.Object(
 		notices: Type.Optional(NoticeSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		sandbox: Type.Optional(SandboxSettingsSchema),
+		autoApproveUndoable: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run deletes and git restores of workspace files without asking when the checkpoint taken first can restore everything they remove. Global setting only.",
+				default: SETTINGS_DEFAULTS.autoApproveUndoable,
+			}),
+		),
 		sessionDir: Type.Optional(
 			Type.String({
 				description: "Custom session storage directory, in the same format as the --session-dir CLI flag.",

@@ -65,6 +65,20 @@ const EXCLUDED_FILE_NAMES = new Set([
 	"secrets.yml",
 ]);
 
+/**
+ * Ignored path segments whose content a build or install recreates. Deleting them loses nothing a
+ * person made, so a checkpoint that does not capture them can still count as an undo.
+ */
+const REGENERATED_DIRECTORY_SEGMENTS = new Set([
+	...[...EXCLUDED_DIRECTORY_SEGMENTS].filter((segment) => segment !== ".git"),
+	"dist",
+	"build",
+	"target",
+	"out",
+	"coverage",
+	".cache",
+]);
+
 /** Example environment files that hold no secrets and stay capturable. */
 const EXAMPLE_ENV_FILE_NAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 
@@ -326,6 +340,30 @@ export class GitCheckpointStore {
 	/** Whether `commitOrTree` exists in the repository's object database as a commit or tree. */
 	async hasObject(repo: GitRepository, commitOrTree: string): Promise<boolean> {
 		return (await this.resolveTree(repo, commitOrTree)) !== undefined;
+	}
+
+	/**
+	 * Paths under `paths` (worktree-root-relative POSIX) that a call removing or rewriting them would
+	 * lose because no snapshot captures them: ignored files and secret-looking untracked files, except
+	 * regenerated build and dependency output. Undefined when a path is outside the snapshot scope or
+	 * git cannot answer; callers treat that as "not covered".
+	 */
+	async uncapturedPaths(repo: GitRepository, paths: readonly string[]): Promise<string[] | undefined> {
+		if (paths.some((path) => !inScope(path, repo.scope) || path === "" || path === repo.scope)) return undefined;
+		// Literal pathspecs: a file named `*.log` names only itself.
+		const env = { GIT_LITERAL_PATHSPECS: "1" };
+		const [ignored, untracked] = await Promise.all([
+			runGit(repo.toplevel, ["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory", "--", ...paths], {
+				env,
+			}),
+			runGit(repo.toplevel, ["ls-files", "-z", "-o", "--exclude-standard", "--", ...paths], { env }),
+		]);
+		if (ignored.code !== 0 || untracked.code !== 0) return undefined;
+		const lost = [
+			...splitNul(ignored.stdout.toString("utf8")),
+			...splitNul(untracked.stdout.toString("utf8")).filter(isExcludedUntrackedPath),
+		];
+		return lost.filter((path) => !path.split("/").some((segment) => REGENERATED_DIRECTORY_SEGMENTS.has(segment)));
 	}
 
 	/** Files inside `repo.scope` that the next snapshot captures, as worktree-root-relative POSIX paths. */

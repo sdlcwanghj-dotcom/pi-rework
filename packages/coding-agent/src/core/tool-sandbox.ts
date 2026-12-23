@@ -12,7 +12,12 @@ import { spawnProcessSync } from "../utils/child-process.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { ShellConfig } from "../utils/shell.ts";
 import { sandboxEnv } from "./sandbox-env.ts";
-import { type SandboxProxy, type SandboxProxyEndpoint, startSandboxProxy } from "./sandbox-proxy.ts";
+import {
+	type SandboxHostApprover,
+	type SandboxProxy,
+	type SandboxProxyEndpoint,
+	startSandboxProxy,
+} from "./sandbox-proxy.ts";
 
 /** How shell commands are confined. `policy-only` means only the deterministic policy applies. */
 export type ToolSandboxMode = "bwrap" | "sandbox-exec" | "policy-only";
@@ -50,6 +55,11 @@ export interface ToolSandbox {
 	mode: Exclude<ToolSandboxMode, "policy-only">;
 	/** What a call without a network permit can reach now; the allowlist is read from settings each time. */
 	defaultNetwork(): ToolSandboxNetwork;
+	/**
+	 * Let `approver` decide hosts the proxy finds off the allowlist, instead of refusing them. The
+	 * returned function removes it, unless another approver replaced it since.
+	 */
+	onBlockedHost?(approver: SandboxHostApprover): () => void;
 	/** The command, arguments, and environment that run `command` inside the boundary. */
 	wrapShell(
 		shell: ShellConfig,
@@ -240,16 +250,24 @@ const BRIDGE_SOCKET = "/tmp/.pi-sandbox/proxy.sock";
  */
 function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSandbox {
 	let proxy: Promise<SandboxProxy> | undefined;
+	let approver: SandboxHostApprover | undefined;
+	const askHost: SandboxHostApprover = async (host, port) => (approver === undefined ? false : approver(host, port));
 	const defaultNetwork = (): ToolSandboxNetwork =>
 		platform.proxyKind !== undefined && context.allowedHosts().length > 0 ? "allowlist" : "none";
 	return {
 		mode: platform.mode,
 		defaultNetwork,
+		onBlockedHost(next) {
+			approver = next;
+			return () => {
+				if (approver === next) approver = undefined;
+			};
+		},
 		async wrapShell(shell, command, cwd, env, permit) {
 			let route: NetworkRoute = { kind: "none" };
 			if (permit?.allowNetwork === true) route = { kind: "full" };
 			else if (platform.proxyKind !== undefined && defaultNetwork() === "allowlist") {
-				proxy ??= startSandboxProxy(platform.proxyKind, context.allowedHosts);
+				proxy ??= startSandboxProxy(platform.proxyKind, context.allowedHosts, askHost);
 				try {
 					route = { kind: "proxy", endpoint: (await proxy).endpoint };
 				} catch {
