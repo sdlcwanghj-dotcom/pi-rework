@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ function fakeSelection(
 	platform: NodeJS.Platform,
 	prefix: string,
 	script: string,
+	options: { extraTools?: readonly string[]; allowedHosts?: readonly string[] } = {},
 ): {
 	selection: ToolSandboxSelection;
 	root: string;
@@ -21,12 +22,16 @@ function fakeSelection(
 	const bin = join(root, "bin");
 	mkdirSync(bin);
 	const executable = join(bin, prefix);
-	writeFileSync(executable, script);
-	chmodSync(executable, 0o755);
+	for (const name of [prefix, ...(options.extraTools ?? [])]) {
+		writeFileSync(join(bin, name), script);
+		chmodSync(join(bin, name), 0o755);
+	}
 	const selection = createToolSandbox({
 		platform,
 		homeDir: join(root, "home"),
 		env: { PATH: bin },
+		cacheDir: join(root, "cache"),
+		...(options.allowedHosts ? { allowedHosts: () => options.allowedHosts ?? [] } : {}),
 		...(prefix === "sandbox-exec" ? { sandboxExecPath: executable } : {}),
 	});
 	return { selection, root };
@@ -40,8 +45,8 @@ function valuesAfter(args: readonly string[], option: string): string[] {
 	return values;
 }
 
-describe("tool sandbox", () => {
-	it("passes one --dir argument per created ancestor for a workspace under /tmp", () => {
+describe("tool sandbox", async () => {
+	it("passes one --dir argument per created ancestor for a workspace under /tmp", async () => {
 		const workspaceRoot = mkdtempSync(join(tmpdir(), "pi-sandbox-workspace-"));
 		const workspace = join(workspaceRoot, "one", "two");
 		mkdirSync(workspace, { recursive: true });
@@ -50,7 +55,13 @@ describe("tool sandbox", () => {
 			try {
 				expect(selection.sandbox?.mode).toBe("bwrap");
 				const sandbox = selection.sandbox as ToolSandbox;
-				const wrapped = sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined);
+				const wrapped = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"true",
+					workspace,
+					{},
+					undefined,
+				);
 				expect(valuesAfter(wrapped.args, "--dir")).toEqual([workspaceRoot, join(workspaceRoot, "one"), workspace]);
 				expect(wrapped.args.filter((arg) => arg === "--dir")).toHaveLength(3);
 			} finally {
@@ -61,18 +72,25 @@ describe("tool sandbox", () => {
 		}
 	});
 
-	it("omits --unshare-net only when the permit allows the network", () => {
+	it("omits --unshare-net only when the permit allows the network", async () => {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-network-"));
 		try {
 			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap);
 			try {
 				const sandbox = selection.sandbox as ToolSandbox;
 				expect(
-					sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined).args,
+					(await sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined)).args,
 				).toContain("--unshare-net");
 				expect(
-					sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, { allowNetwork: true })
-						.args,
+					(
+						await sandbox.wrapShell(
+							{ shell: "/bin/sh", args: ["-c"] },
+							"true",
+							workspace,
+							{},
+							{ allowNetwork: true },
+						)
+					).args,
 				).not.toContain("--unshare-net");
 			} finally {
 				rmSync(root, { recursive: true, force: true });
@@ -82,14 +100,20 @@ describe("tool sandbox", () => {
 		}
 	});
 
-	it("uses the macOS profile's write deny and network switch", () => {
+	it("uses the macOS profile's write deny and network switch", async () => {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-mac-"));
 		try {
 			const { selection, root } = fakeSelection("darwin", "sandbox-exec", fakeBwrap);
 			try {
 				const sandbox = selection.sandbox as ToolSandbox;
-				const denied = sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined);
-				const allowed = sandbox.wrapShell(
+				const denied = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"true",
+					workspace,
+					{},
+					undefined,
+				);
+				const allowed = await sandbox.wrapShell(
 					{ shell: "/bin/sh", args: ["-c"] },
 					"true",
 					workspace,
@@ -109,19 +133,21 @@ describe("tool sandbox", () => {
 		}
 	});
 
-	it("binds an approved outside path read-write through its existing ancestor", () => {
+	it("binds an approved outside path read-write through its existing ancestor", async () => {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-permit-"));
 		const outside = mkdtempSync(join(tmpdir(), "pi-sandbox-outside-"));
 		try {
 			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap);
 			try {
 				const sandbox = selection.sandbox as ToolSandbox;
-				const args = sandbox.wrapShell(
-					{ shell: "/bin/sh", args: ["-c"] },
-					"true",
-					workspace,
-					{},
-					{ outsideWorkspace: [join(outside, "new", "file.txt")] },
+				const args = (
+					await sandbox.wrapShell(
+						{ shell: "/bin/sh", args: ["-c"] },
+						"true",
+						workspace,
+						{},
+						{ outsideWorkspace: [join(outside, "new", "file.txt")] },
+					)
 				).args;
 				const bind = valuesAfter(args, "--bind").find((path) => path === outside);
 				expect(bind).toBe(outside);
@@ -134,7 +160,7 @@ describe("tool sandbox", () => {
 		}
 	});
 
-	it("masks credential directories with a tmpfs", () => {
+	it("masks credential directories with a tmpfs", async () => {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-credentials-"));
 		const root = mkdtempSync(join(tmpdir(), "pi-sandbox-home-"));
 		const home = join(root, "home");
@@ -147,7 +173,8 @@ describe("tool sandbox", () => {
 			const selection = createToolSandbox({ platform: "linux", homeDir: home, env: { PATH: bin } });
 			try {
 				const sandbox = selection.sandbox as ToolSandbox;
-				const args = sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined).args;
+				const args = (await sandbox.wrapShell({ shell: "/bin/sh", args: ["-c"] }, "true", workspace, {}, undefined))
+					.args;
 				expect(valuesAfter(args, "--tmpfs")).toContain(join(home, ".ssh"));
 			} finally {
 				rmSync(root, { recursive: true, force: true });
@@ -157,18 +184,20 @@ describe("tool sandbox", () => {
 		}
 	});
 
-	it.each(["argv", "stdin", "env"] as const)("keeps the command in the %s shell transport", (transport) => {
+	it.each(["argv", "stdin", "env"] as const)("keeps the command in the %s shell transport", async (transport) => {
 		const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-transport-"));
 		try {
 			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap);
 			try {
 				const sandbox = selection.sandbox as ToolSandbox;
-				const args = sandbox.wrapShell(
-					{ shell: "/bin/sh", args: transport === "stdin" ? ["-s"] : ["-c"], commandTransport: transport },
-					"echo ok",
-					workspace,
-					{},
-					undefined,
+				const args = (
+					await sandbox.wrapShell(
+						{ shell: "/bin/sh", args: transport === "stdin" ? ["-s"] : ["-c"], commandTransport: transport },
+						"echo ok",
+						workspace,
+						{},
+						undefined,
+					)
 				).args;
 				expect(args).toContain(transport === "argv" ? "echo ok" : transport === "stdin" ? "-s" : "-c");
 				if (transport !== "argv") expect(args).not.toContain("echo ok");
@@ -185,7 +214,8 @@ describe("tool sandbox", () => {
 		try {
 			const stdinSandbox: ToolSandbox = {
 				mode: "bwrap",
-				wrapShell: () => ({
+				defaultNetwork: () => "none",
+				wrapShell: async () => ({
 					command: process.execPath,
 					args: [
 						"-e",
@@ -211,7 +241,8 @@ describe("tool sandbox", () => {
 
 			const envSandbox: ToolSandbox = {
 				mode: "bwrap",
-				wrapShell: () => ({
+				defaultNetwork: () => "none",
+				wrapShell: async () => ({
 					command: process.execPath,
 					args: ["-e", "process.stdout.write(process.env.PI_BASH_COMMAND ?? '')"],
 				}),
@@ -232,4 +263,176 @@ describe("tool sandbox", () => {
 			rmSync(workspace, { recursive: true, force: true });
 		}
 	});
+
+	describe("network allowlist and package caches", async () => {
+		const sh = { shell: "/bin/sh", args: ["-c"] };
+
+		it("routes a call without a network permit through the proxy bridge when socat and a list exist", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-proxy-"));
+			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap, {
+				extraTools: ["socat"],
+				allowedHosts: ["registry.npmjs.org"],
+			});
+			try {
+				const sandbox = selection.sandbox as ToolSandbox;
+				expect(sandbox.defaultNetwork()).toBe("allowlist");
+				const wrapped = await sandbox.wrapShell(
+					sh,
+					"npm install",
+					workspace,
+					{ NO_PROXY: "example.com" },
+					undefined,
+				);
+				expect(wrapped.args).toContain("--unshare-net");
+				expect(wrapped.args).toContain("--unshare-pid");
+				expect(wrapped.args.at(-1)).toBe("npm install");
+				expect(wrapped.args.slice(-4, -1)).toEqual(["pi-sandbox", "/bin/sh", "-c"]);
+				expect(wrapped.env?.HTTPS_PROXY).toBe("http://127.0.0.1:3128");
+				expect(wrapped.env?.NO_PROXY).toBeUndefined();
+
+				const approved = await sandbox.wrapShell(sh, "curl x", workspace, {}, { allowNetwork: true });
+				expect(approved.args).not.toContain("--unshare-net");
+				expect(approved.args).not.toContain("--unshare-pid");
+				expect(approved.env?.HTTPS_PROXY).toBeUndefined();
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("keeps the network off without socat or with an empty list", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-offline-"));
+			const noSocat = fakeSelection("linux", "bwrap", fakeBwrap, { allowedHosts: ["registry.npmjs.org"] });
+			const emptyList = fakeSelection("linux", "bwrap", fakeBwrap, { extraTools: ["socat"], allowedHosts: [] });
+			try {
+				for (const { selection } of [noSocat, emptyList]) {
+					const sandbox = selection.sandbox as ToolSandbox;
+					expect(sandbox.defaultNetwork()).toBe("none");
+					const wrapped = await sandbox.wrapShell(sh, "true", workspace, {}, undefined);
+					expect(wrapped.args).toContain("--unshare-net");
+					expect(wrapped.args).not.toContain("--unshare-pid");
+					expect(wrapped.env?.HTTPS_PROXY).toBeUndefined();
+				}
+				expect(noSocat.selection.diagnostic.message).toContain("install socat");
+			} finally {
+				rmSync(noSocat.root, { recursive: true, force: true });
+				rmSync(emptyList.root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("binds the package cache writable and points package managers at it", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-cache-"));
+			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap);
+			try {
+				const wrapped = await (selection.sandbox as ToolSandbox).wrapShell(sh, "true", workspace, {}, undefined);
+				const cache = join(root, "cache");
+				expect(valuesAfter(wrapped.args, "--bind")).toContain(cache);
+				expect(wrapped.env?.npm_config_cache).toBe(join(cache, "npm"));
+				expect(wrapped.env?.XDG_CACHE_HOME).toBe(join(cache, "xdg"));
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("mounts a permit's read-only paths over the writable workspace", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-readonly-"));
+			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap);
+			try {
+				const hooks = join(workspace, ".git", "hooks");
+				const args = (
+					await (selection.sandbox as ToolSandbox).wrapShell(
+						sh,
+						"true",
+						workspace,
+						{},
+						{
+							readOnlyPaths: [hooks],
+						},
+					)
+				).args;
+				expect(valuesAfter(args, "--ro-bind-try")).toEqual([hooks]);
+				expect(args.indexOf("--ro-bind-try")).toBeGreaterThan(args.lastIndexOf("--bind"));
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("lets the macOS profile reach only the proxy port and denies writes to read-only paths", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-mac-proxy-"));
+			const { selection, root } = fakeSelection("darwin", "sandbox-exec", fakeBwrap, {
+				allowedHosts: ["registry.npmjs.org"],
+			});
+			try {
+				const wrapped = await (selection.sandbox as ToolSandbox).wrapShell(
+					sh,
+					"true",
+					workspace,
+					{},
+					{
+						readOnlyPaths: [join(workspace, ".git", "hooks")],
+					},
+				);
+				const profile = wrapped.args[1] as string;
+				const port = Number(new URL(wrapped.env?.HTTPS_PROXY ?? "").port);
+				expect(port).toBeGreaterThan(0);
+				expect(profile).toContain("(deny network*)");
+				expect(profile).toContain(`(allow network-outbound (remote ip "localhost:${port}"))`);
+				expect(profile).toContain(`(subpath ${JSON.stringify(join(root, "cache"))})`);
+				expect(
+					profile.indexOf(`(deny file-write* (subpath ${JSON.stringify(join(workspace, ".git", "hooks"))}))`),
+				).toBeGreaterThan(profile.indexOf("(allow file-write*"));
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+	});
+
+	describe.skipIf(!realLinuxSandbox())("real bubblewrap with the proxy bridge", async () => {
+		it("reaches the proxy, which refuses an unlisted host, and keeps read-only paths read-only", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-real-"));
+			const cache = mkdtempSync(join(tmpdir(), "pi-sandbox-real-cache-"));
+			mkdirSync(join(workspace, ".git", "hooks"), { recursive: true });
+			try {
+				const selection = createToolSandbox({ allowedHosts: () => ["registry.npmjs.org"], cacheDir: cache });
+				expect(selection.mode).toBe("bwrap");
+				const sandbox = selection.sandbox as ToolSandbox;
+				const output: string[] = [];
+				const result = await createLocalShellOperations("bash", () => ({ shell: "/bin/sh", args: ["-c"] }), {
+					current: () => sandbox,
+				}).exec(
+					[
+						"curl -sS -o /dev/null https://unlisted.invalid 2>&1 | head -1",
+						'mkdir -p "$npm_config_cache" && touch "$npm_config_cache/ok" && echo cache-writable',
+						"touch .git/hooks/pre-commit 2>/dev/null || echo hooks-read-only",
+					].join("\n"),
+					workspace,
+					{
+						onData: (data) => output.push(data.toString()),
+						permit: { readOnlyPaths: [join(workspace, ".git", "hooks")] },
+						env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+					},
+				);
+				const text = output.join("");
+				expect(result.exitCode).toBe(0);
+				expect(text).toContain("403");
+				expect(text).toContain("cache-writable");
+				expect(text).toContain("hooks-read-only");
+			} finally {
+				rmSync(workspace, { recursive: true, force: true });
+				rmSync(cache, { recursive: true, force: true });
+			}
+		});
+	});
 });
+
+/** Whether this machine can run the real Linux sandbox with its proxy bridge and has curl to test it. */
+function realLinuxSandbox(): boolean {
+	if (process.platform !== "linux") return false;
+	return ["bwrap", "socat", "curl"].every((name) =>
+		(process.env.PATH ?? "").split(":").some((directory) => directory !== "" && existsSync(join(directory, name))),
+	);
+}

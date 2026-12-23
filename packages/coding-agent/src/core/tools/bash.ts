@@ -141,14 +141,17 @@ export function createLocalShellOperations(
 			const commandFromStdin = transport === "stdin";
 			const shellEnv = env ?? getShellEnv();
 			const activeSandbox = sandbox?.current();
-			const sandboxed = activeSandbox?.wrapShell(shellForSpawn, command, cwd, shellEnv, permit);
+			const sandboxed = await activeSandbox?.wrapShell(shellForSpawn, command, cwd, shellEnv, permit);
 			const child = spawn(
 				sandboxed?.command ?? shellConfig.shell,
 				sandboxed ? sandboxed.args : transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
 				{
 					cwd,
 					detached: process.platform !== "win32",
-					env: transport === "env" ? { ...shellEnv, [SHELL_COMMAND_ENV_VAR]: command } : shellEnv,
+					env:
+						transport === "env"
+							? { ...(sandboxed?.env ?? shellEnv), [SHELL_COMMAND_ENV_VAR]: command }
+							: (sandboxed?.env ?? shellEnv),
 					stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 					windowsHide: true,
 				},

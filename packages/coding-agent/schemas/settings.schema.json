@@ -708,6 +708,35 @@
         }
       }
     },
+    "sandbox": {
+      "type": "object",
+      "properties": {
+        "autoApprove": {
+          "type": "boolean",
+          "description": "Run shell calls the OS sandbox already bounds without asking: commands the policy cannot read and, while the network allowlist is active, dependency installs.",
+          "default": true
+        },
+        "allowedDomains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Hosts sandboxed shell commands reach through Pi's proxy without network approval; *.example.com covers subdomains. Replaces the default package registries; an empty list turns the proxy off.",
+          "default": [
+            "registry.npmjs.org",
+            "registry.yarnpkg.com",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "index.crates.io",
+            "static.crates.io",
+            "proxy.golang.org",
+            "sum.golang.org",
+            "rubygems.org"
+          ]
+        }
+      },
+      "description": "Global setting only."
+    },
     "sessionDir": {
       "type": "string",
       "description": "Custom session storage directory, in the same format as the --session-dir CLI flag."

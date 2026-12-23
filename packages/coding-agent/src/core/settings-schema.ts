@@ -231,6 +231,26 @@ const SkillsInputSchema = Type.Union(
 	{ description: "Local skill file paths or directories." },
 );
 
+const SandboxSettingsSchema = Type.Object(
+	{
+		autoApprove: Type.Optional(
+			Type.Boolean({
+				description:
+					"Run shell calls the OS sandbox already bounds without asking: commands the policy cannot read and, while the network allowlist is active, dependency installs.",
+				default: SETTINGS_DEFAULTS.sandbox.autoApprove,
+			}),
+		),
+		allowedDomains: Type.Optional(
+			Type.Array(Type.String(), {
+				description:
+					"Hosts sandboxed shell commands reach through Pi's proxy without network approval; *.example.com covers subdomains. Replaces the default package registries; an empty list turns the proxy off.",
+				default: [...SETTINGS_DEFAULTS.sandbox.allowedDomains],
+			}),
+		),
+	},
+	{ description: "Global setting only." },
+);
+
 const ApprovalTargetSchema = Type.Object({
 	path: Type.Optional(Type.String({ description: "Absolute path prefix; covers that path and its descendants." })),
 	command: Type.Optional(Type.String({ description: "First word of the command, such as rm or git." })),
@@ -436,6 +456,7 @@ export const SettingsSchema = Type.Object(
 		warnings: Type.Optional(WarningSettingsSchema),
 		notices: Type.Optional(NoticeSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
+		sandbox: Type.Optional(SandboxSettingsSchema),
 		sessionDir: Type.Optional(
 			Type.String({
 				description: "Custom session storage directory, in the same format as the --session-dir CLI flag.",

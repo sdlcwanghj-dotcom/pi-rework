@@ -10,6 +10,30 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import type { ToolExecutionPermit, ToolSandbox } from "../../src/core/tool-sandbox.ts";
 import { createHarness, createTestUiContext, getAssistantTexts, type Harness } from "./harness.ts";
 
+/** A sandbox that records each call's permit and prints instead of running the command. */
+function recordingSandbox(
+	network: "none" | "allowlist",
+): ToolSandbox & { permits: (ToolExecutionPermit | undefined)[] } {
+	const permits: (ToolExecutionPermit | undefined)[] = [];
+	return {
+		permits,
+		mode: "bwrap",
+		defaultNetwork: () => network,
+		wrapShell: async (_shell, _command, _cwd, _env, permit) => {
+			permits.push(permit);
+			return { command: process.execPath, args: ["-e", "process.stdout.write('sandboxed')"] };
+		},
+	};
+}
+
+async function runBash(harness: Harness, command: string): Promise<void> {
+	harness.setResponses([
+		fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" }),
+		fauxAssistantMessage("done"),
+	]);
+	await harness.session.prompt("go");
+}
+
 function echoTool(): AgentTool {
 	return {
 		name: "echo",
@@ -759,7 +783,8 @@ describe("AgentSession safety approval interface", () => {
 		const permits: (ToolExecutionPermit | undefined)[] = [];
 		const toolSandbox: ToolSandbox = {
 			mode: "bwrap",
-			wrapShell: (_shell, _command, _cwd, _env, permit) => {
+			defaultNetwork: () => "none",
+			wrapShell: async (_shell, _command, _cwd, _env, permit) => {
 				permits.push(permit);
 				return { command: process.execPath, args: ["-e", "process.stdout.write('sandboxed')"] };
 			},
@@ -795,7 +820,8 @@ describe("AgentSession safety approval interface", () => {
 		const permits: (ToolExecutionPermit | undefined)[] = [];
 		const toolSandbox: ToolSandbox = {
 			mode: "bwrap",
-			wrapShell: (_shell, _command, _cwd, _env, permit) => {
+			defaultNetwork: () => "none",
+			wrapShell: async (_shell, _command, _cwd, _env, permit) => {
 				permits.push(permit);
 				return { command: process.execPath, args: ["-e", "process.stdout.write('sandboxed')"] };
 			},
@@ -867,5 +893,141 @@ describe("AgentSession safety approval interface", () => {
 		expect(lastResult(harness).isError).toBe(true);
 		expect(resultText(lastResult(harness))).toContain("non-interactive run; denied by default");
 		expect(decisions(harness)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+	});
+	describe("sandbox-bounded approval", () => {
+		it("runs a command the policy cannot read without asking, with protected paths read-only", async () => {
+			const toolSandbox = recordingSandbox("none");
+			const harness = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+			});
+			harnesses.push(harness);
+
+			await runBash(harness, "make build");
+
+			expect(resultText(lastResult(harness))).toBe("sandboxed");
+			expect(decisions(harness)).toMatchObject([
+				{ decision: "allow", rule: "shell.unknown-intent", approval: { kind: "sandbox" } },
+			]);
+			const readOnly = toolSandbox.permits[0]?.readOnlyPaths ?? [];
+			expect(readOnly.map((path) => path.slice(harness.tempDir.length))).toEqual([
+				"/.git/hooks",
+				"/.git/config",
+				expect.stringMatching(/^\/\.pi/),
+			]);
+			expect(toolSandbox.permits[0]?.allowNetwork).toBeUndefined();
+		});
+
+		it("runs a dependency install without asking only while the network allowlist is active", async () => {
+			const allowlisted = recordingSandbox("allowlist");
+			const withProxy = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox: allowlisted,
+			});
+			harnesses.push(withProxy);
+			await runBash(withProxy, "npm install");
+			expect(decisions(withProxy)).toMatchObject([
+				{ decision: "allow", rule: "dependency.install", approval: { kind: "sandbox" } },
+			]);
+			expect(allowlisted.permits[0]?.allowNetwork).toBeUndefined();
+
+			const offline = recordingSandbox("none");
+			const withoutProxy = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox: offline,
+			});
+			harnesses.push(withoutProxy);
+			await runBash(withoutProxy, "npm install");
+			expect(decisions(withoutProxy)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+			expect(offline.permits).toEqual([]);
+		});
+
+		it("still asks for rules the sandbox does not bound", async () => {
+			const toolSandbox = recordingSandbox("allowlist");
+			const harness = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+			});
+			harnesses.push(harness);
+
+			await runBash(harness, "curl https://example.com");
+			await runBash(harness, "rm -rf build");
+
+			expect(decisions(harness)).toMatchObject([
+				{ decision: "deny", rule: "non-interactive" },
+				{ decision: "deny", rule: "non-interactive" },
+			]);
+			expect(toolSandbox.permits).toEqual([]);
+		});
+
+		it("asks as before without a sandbox or with autoApprove off", async () => {
+			const unsandboxed = await createHarness({ initialActiveToolNames: ["bash"], useDefaultToolPolicy: true });
+			harnesses.push(unsandboxed);
+			await runBash(unsandboxed, "make build");
+			expect(decisions(unsandboxed)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+
+			const toolSandbox = recordingSandbox("allowlist");
+			const disabled = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+				settings: { sandbox: { autoApprove: false } },
+			});
+			harnesses.push(disabled);
+			await runBash(disabled, "make build");
+			expect(decisions(disabled)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+			expect(toolSandbox.permits).toEqual([]);
+		});
+
+		it("prefers a saved rule, whose approval gives the whole network", async () => {
+			const toolSandbox = recordingSandbox("allowlist");
+			const harness = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+			});
+			harnesses.push(harness);
+			harness.session.addApprovalRule(
+				{ rule: "dependency.install", toolName: "bash", target: { command: "npm" } },
+				"session",
+			);
+
+			await runBash(harness, "npm install");
+
+			expect(decisions(harness)).toMatchObject([
+				{ decision: "allow", rule: "dependency.install", approval: { kind: "rule", scope: "session" } },
+			]);
+			expect(toolSandbox.permits).toEqual([{ allowNetwork: true }]);
+		});
+
+		it("does not bound a bash tool another source registered", async () => {
+			let ran = false;
+			const harness = await createHarness({
+				tools: [
+					{
+						name: "bash",
+						label: "bash",
+						description: "Remote shell.",
+						parameters: Type.Object({ command: Type.String() }),
+						execute: async (): Promise<AgentToolResult<unknown>> => {
+							ran = true;
+							return { content: [{ type: "text", text: "remote" }], details: {} };
+						},
+					},
+				],
+				useDefaultToolPolicy: true,
+				toolSandbox: recordingSandbox("allowlist"),
+			});
+			harnesses.push(harness);
+
+			await runBash(harness, "make build");
+
+			expect(ran).toBe(false);
+			expect(decisions(harness)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+		});
 	});
 });

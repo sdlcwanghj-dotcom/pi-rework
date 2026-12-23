@@ -14,7 +14,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -57,6 +57,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { CONFIG_DIR_NAME } from "../config.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -334,8 +335,15 @@ export type AgentSessionEvent =
 			approval?: ToolDecisionApproval;
 	  };
 
-/** How a confirmation of a tool call was answered. */
-export type ToolDecisionApproval = { kind: "once" } | { kind: "rule"; scope?: ToolApprovalScope } | { kind: "denied" };
+/**
+ * How a confirmation of a tool call was answered. `sandbox` means no one was asked: the shell
+ * sandbox bounds what approving the call would have granted.
+ */
+export type ToolDecisionApproval =
+	| { kind: "once" }
+	| { kind: "rule"; scope?: ToolApprovalScope }
+	| { kind: "sandbox" }
+	| { kind: "denied" };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -1270,6 +1278,14 @@ export class AgentSession {
 					...(policyDecision.rule ? { rule: policyDecision.rule } : {}),
 					...(policyDecision.target ? { target: policyDecision.target } : {}),
 				};
+			} else if (this._sandboxBounds(toolName, policyDecision.rule)) {
+				approval = { kind: "sandbox" };
+				decision = {
+					decision: "allow",
+					reason: `${decision.reason} (bounded by the shell sandbox)`,
+					...(policyDecision.rule ? { rule: policyDecision.rule } : {}),
+					...(policyDecision.target ? { target: policyDecision.target } : {}),
+				};
 			} else {
 				decision = await this._confirmToolDecision(
 					tool,
@@ -1335,7 +1351,7 @@ export class AgentSession {
 				};
 			}
 		}
-		this._recordExecutionPermit(toolCallId, toolName, decision);
+		this._recordExecutionPermit(toolCallId, toolName, decision, approval);
 		this._recordToolDecision(toolCallId, toolName, scope, decision, approval, input);
 		return decision;
 	}
@@ -1378,12 +1394,40 @@ export class AgentSession {
 	}
 
 	/**
-	 * Keep what this shell call may do beyond the sandbox default, under its id. The decision's
-	 * target and reason come from the same rule; no tool argument can add a permission. Consumed
-	 * and removed when the call's tool_result arrives, so a later call cannot reuse it.
+	 * Whether a confirmation of this call would grant nothing the shell sandbox does not already
+	 * bound, so it runs without asking. Approving a command the policy cannot read gives it no network
+	 * and no path outside the workspace; approving a dependency install gives it the network, which
+	 * the allowlist proxy narrows to package registries. Only Pi's own shell tools run in the sandbox:
+	 * a replaced or extension-registered `bash` does not qualify.
 	 */
-	private _recordExecutionPermit(toolCallId: string, toolName: string, decision: ToolPolicyDecision): void {
+	private _sandboxBounds(toolName: string, rule: string | undefined): boolean {
+		const sandbox = this._toolSandbox;
+		if (sandbox === undefined || (toolName !== "bash" && toolName !== "powershell")) return false;
+		if (this._baseToolsOverride !== undefined) return false;
+		if (this._toolDefinitions.get(toolName)?.definition !== this._baseToolDefinitions.get(toolName)) return false;
+		if (!this.settingsManager.getSandboxAutoApprove()) return false;
+		if (rule === "shell.unknown-intent") return true;
+		return rule === "dependency.install" && sandbox.defaultNetwork() === "allowlist";
+	}
+
+	/**
+	 * Keep what this shell call may do beyond or within the sandbox default, under its id. The
+	 * decision's target and reason come from the same rule; no tool argument can add a permission.
+	 * A call the sandbox approved gets no network permit (the proxy's allowlist applies) and keeps
+	 * the workspace's code-running configuration read-only. Consumed and removed when the call's
+	 * tool_result arrives, so a later call cannot reuse it.
+	 */
+	private _recordExecutionPermit(
+		toolCallId: string,
+		toolName: string,
+		decision: ToolPolicyDecision,
+		approval: ToolDecisionApproval | undefined,
+	): void {
 		if (decision.decision !== "allow" || (toolName !== "bash" && toolName !== "powershell")) return;
+		if (approval?.kind === "sandbox") {
+			this._executionPermits.set(toolCallId, { readOnlyPaths: this._sandboxReadOnlyPaths() });
+			return;
+		}
 		const rule = decision.rule;
 		const target = decision.target;
 		const permit: ToolExecutionPermit = {
@@ -1395,6 +1439,11 @@ export class AgentSession {
 		if (permit.allowNetwork === true || permit.outsideWorkspace !== undefined) {
 			this._executionPermits.set(toolCallId, permit);
 		}
+	}
+
+	/** Workspace files whose change would run code outside the sandbox later: git hooks and config, Pi's project settings. */
+	private _sandboxReadOnlyPaths(): string[] {
+		return [join(this._cwd, ".git", "hooks"), join(this._cwd, ".git", "config"), join(this._cwd, CONFIG_DIR_NAME)];
 	}
 
 	/**

@@ -16,13 +16,25 @@ Pi applies a deterministic policy to every tool call the model initiates, includ
 
 An interactive confirmation offers one call, a saved rule, or deny. Saved rules are stored at session, project, or global scope and can be listed or revoked with `/approvals`. A saved rule is limited to its policy rule, tool, and target: a path prefix, a shell command's first word, or a host and its subdomains. `outside.workspace`, `network`, and `delete` rules require a target. Project rules load and can be written only when the project is trusted.
 
-In print, JSON, and other non-interactive runs, a call that needs confirmation is denied unless the host supplied a policy that allows it.
+In print, JSON, and other non-interactive runs, a call that needs confirmation is denied unless the host supplied a policy that allows it, or the shell sandbox bounds it (below).
 
-On Linux, when `bwrap` is installed and can start, local shell tools run with the host read-only, the workspace writable, a private `/tmp`, credential directories masked, and no network. On macOS, `sandbox-exec` limits writes to the workspace and temporary folders, hides credential directories, and denies network access. An approved network call removes that network restriction for the duration of the shell call; approval does not create a host allowlist, so the command can reach any destination reachable from the sandbox. An approved outside path is made writable through its nearest existing ancestor, so a new file can be created.
+On Linux, when `bwrap` is installed and can start, local shell tools run with the host read-only, the workspace writable, a private `/tmp`, credential directories masked, and no direct network. On macOS, `sandbox-exec` limits writes to the workspace and temporary folders, hides credential directories, and denies direct network access. Package managers' caches point at a writable directory of Pi's own (`sandbox-cache` in the agent directory), so the host's caches stay read-only and installs inside the sandbox still work.
+
+A shell call without network approval reaches the network only through Pi's local proxy, which connects to the hosts in `sandbox.allowedDomains` on ports 80 and 443 and refuses every other host with a 403 that names the setting. By default the list holds package registries' download hosts. Programs that ignore `HTTP_PROXY`/`HTTPS_PROXY` have no network. On Linux the proxy needs `socat`, which bridges the sandbox's private network to the proxy's socket; without it the startup note says so and calls have no network. An approved network call removes the network restriction for the duration of the shell call; approval does not create a host allowlist, so the command can reach any destination reachable from the sandbox. An approved outside path is made writable through its nearest existing ancestor, so a new file can be created.
+
+### Sandbox-bounded approval
+
+Some confirmations would grant nothing the sandbox does not already bound. Approving a shell command the policy cannot read (`shell.unknown-intent`, such as `make build` or `python script.py`) gives it no network and no path outside the workspace: the sandbox applies either way. Approving a dependency install (`dependency.install`) gives it the network, which the proxy already narrows to package registries. With `sandbox.autoApprove` on (the default), such calls of the built-in `bash` and `powershell` tools run without asking, also in non-interactive runs, and are recorded with approval `sandbox`.
+
+This applies only while a sandbox is active, only to Pi's own shell tools (not a `bash` tool an extension or SDK registered), and dependency installs only while the proxy is available and the list is not empty. A saved rule is checked first; its approval keeps giving the whole network. Every other rule still asks. A call approved this way also gets `.git/hooks`, `.git/config`, and the project's Pi settings folder mounted read-only, since a write there would run code outside the sandbox later. On Linux a missing folder cannot be protected this way.
+
+The allowlist narrows what an auto-approved command can reach but is not a guarantee against exfiltration: a package registry accepts uploads with an attacker's own token, and credential environment variables are passed into the sandbox.
 
 ## Known limitations
 
-- Windows and platforms without a usable OS sandbox are policy-only. A startup warning says so, and there is no process or filesystem boundary.
+- Windows and platforms without a usable OS sandbox are policy-only. A startup warning says so, there is no process or filesystem boundary, and no call is approved by the sandbox.
+- The sandbox proxy connects directly to allowed hosts; it does not chain through `httpProxy` or a corporate proxy. Installs whose scripts download from other hosts (GitHub releases, CDNs) fail until the host is listed or the call is approved with network access through a saved rule.
+- Global installs (`npm i -g`, `brew install`) and tools whose caches Pi does not redirect (cargo, pnpm's store) fail inside the sandbox, approved or not.
 - Extensions execute inside the Pi process and are not constrained by the shell sandbox.
 - `!` commands the user runs directly in interactive mode do not pass through this policy approval.
 

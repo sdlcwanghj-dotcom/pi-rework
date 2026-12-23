@@ -1102,6 +1102,19 @@ export class SettingsManager {
 		return value === "always" || value === "never" ? value : SETTINGS_DEFAULTS.defaultProjectTrust;
 	}
 
+	/** Whether calls the shell sandbox bounds run without asking. Global only: a project cannot loosen it. */
+	getSandboxAutoApprove(): boolean {
+		const value = this.globalSettings.sandbox?.autoApprove;
+		return typeof value === "boolean" ? value : SETTINGS_DEFAULTS.sandbox.autoApprove;
+	}
+
+	/** Hosts sandboxed shell commands reach through Pi's proxy. Global only: a project cannot widen the list. */
+	getSandboxAllowedDomains(): readonly string[] {
+		const value = this.globalSettings.sandbox?.allowedDomains;
+		if (!Array.isArray(value)) return SETTINGS_DEFAULTS.sandbox.allowedDomains;
+		return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+	}
+
 	setDefaultProjectTrust(defaultProjectTrust: DefaultProjectTrust): void {
 		this.globalSettings.defaultProjectTrust = defaultProjectTrust;
 		this.markModified("defaultProjectTrust");

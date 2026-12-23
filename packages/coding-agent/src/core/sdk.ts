@@ -488,7 +488,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
 		toolSandbox:
-			options.toolSandbox ?? (options.reportToolSandbox === false ? undefined : createToolSandbox().sandbox),
+			options.toolSandbox ??
+			(options.reportToolSandbox === false
+				? undefined
+				: createToolSandbox({
+						allowedHosts: () => settingsManager.getSandboxAllowedDomains(),
+						cacheDir: join(agentDir, "sandbox-cache"),
+					}).sandbox),
 	});
 
 	const extensionsResult = resourceLoader.getExtensions();

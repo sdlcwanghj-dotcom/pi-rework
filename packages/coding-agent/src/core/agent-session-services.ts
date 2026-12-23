@@ -204,7 +204,10 @@ export async function createAgentSessionServices(
 		diagnostics.push({ type: "warning", message: `models.json error: ${modelsJsonError}` });
 	}
 	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
-	const sandbox = createToolSandbox();
+	const sandbox = createToolSandbox({
+		allowedHosts: () => settingsManager.getSandboxAllowedDomains(),
+		cacheDir: join(agentDir, "sandbox-cache"),
+	});
 	diagnostics.push(sandbox.diagnostic);
 
 	return {

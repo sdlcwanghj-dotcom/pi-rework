@@ -63,6 +63,21 @@ export const SETTINGS_DEFAULTS = {
 		mode: "on",
 		inlineBudget: 0,
 	},
+	sandbox: {
+		autoApprove: true,
+		// Package registries' download hosts only: their upload endpoints live on other hosts.
+		allowedDomains: [
+			"registry.npmjs.org",
+			"registry.yarnpkg.com",
+			"pypi.org",
+			"files.pythonhosted.org",
+			"index.crates.io",
+			"static.crates.io",
+			"proxy.golang.org",
+			"sum.golang.org",
+			"rubygems.org",
+		],
+	},
 	cacheWarming: "idle",
 	tuiMode: "fullscreen",
 	fullscreenExitOutput: "transcript",
