@@ -495,6 +495,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						allowedHosts: () => settingsManager.getSandboxAllowedDomains(),
 						passEnv: () => settingsManager.getSandboxPassEnv(),
 						cacheDir: join(agentDir, "sandbox-cache"),
+						secretFiles: [join(agentDir, "auth.json"), join(agentDir, "models.json")],
 					}).sandbox),
 	});
 

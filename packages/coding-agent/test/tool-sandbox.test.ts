@@ -45,7 +45,7 @@ function valuesAfter(args: readonly string[], option: string): string[] {
 	return values;
 }
 
-describe("tool sandbox", async () => {
+describe("tool sandbox", () => {
 	it("passes one --dir argument per created ancestor for a workspace under /tmp", async () => {
 		const workspaceRoot = mkdtempSync(join(tmpdir(), "pi-sandbox-workspace-"));
 		const workspace = join(workspaceRoot, "one", "two");
@@ -264,7 +264,7 @@ describe("tool sandbox", async () => {
 		}
 	});
 
-	describe("network allowlist and package caches", async () => {
+	describe("network allowlist and package caches", () => {
 		const sh = { shell: "/bin/sh", args: ["-c"] };
 
 		it("routes a call without a network permit through the proxy bridge when socat and a list exist", async () => {
@@ -391,13 +391,95 @@ describe("tool sandbox", async () => {
 		});
 	});
 
-	describe.skipIf(!realLinuxSandbox())("real bubblewrap with the proxy bridge", async () => {
+	describe("credential files", () => {
+		const sh = { shell: "/bin/sh", args: ["-c"] };
+
+		function credentialHome(): { root: string; home: string; secret: string } {
+			const root = mkdtempSync(join(tmpdir(), "pi-sandbox-secrets-"));
+			const home = join(root, "home");
+			mkdirSync(join(home, ".config", "gh"), { recursive: true });
+			writeFileSync(join(home, ".npmrc"), "//registry.npmjs.org/:_authToken=npm_x\n");
+			const secret = join(root, "agent", "auth.json");
+			mkdirSync(join(root, "agent"));
+			writeFileSync(secret, "{}");
+			return { root, home, secret };
+		}
+
+		it("hides other tools' credential files from a call no person approved, and Pi's own from every call", async () => {
+			const { root, home, secret } = credentialHome();
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-secrets-ws-"));
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			writeFileSync(join(bin, "bwrap"), fakeBwrap);
+			chmodSync(join(bin, "bwrap"), 0o755);
+			try {
+				const selection = createToolSandbox({
+					platform: "linux",
+					homeDir: home,
+					env: { PATH: bin },
+					cacheDir: join(root, "cache"),
+					secretFiles: [secret],
+				});
+				const sandbox = selection.sandbox as ToolSandbox;
+				const unapproved = (await sandbox.wrapShell(sh, "true", workspace, {}, undefined)).args;
+				expect(valuesAfter(unapproved, "/dev/null")).toEqual(
+					expect.arrayContaining([secret, join(home, ".npmrc")]),
+				);
+				expect(valuesAfter(unapproved, "--tmpfs")).toContain(join(home, ".config", "gh"));
+				// A missing credential path is skipped: bwrap cannot mount over it, and the command cannot create it.
+				expect(unapproved).not.toContain(join(home, ".netrc"));
+
+				const approved = (await sandbox.wrapShell(sh, "true", workspace, {}, { passCredentials: true })).args;
+				expect(valuesAfter(approved, "/dev/null")).toEqual([secret]);
+				expect(valuesAfter(approved, "--tmpfs")).not.toContain(join(home, ".config", "gh"));
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("denies reading them in the macOS profile unless a person approved the call", async () => {
+			const { root, home, secret } = credentialHome();
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-secrets-mac-"));
+			const executable = join(root, "sandbox-exec");
+			writeFileSync(executable, fakeBwrap);
+			chmodSync(executable, 0o755);
+			try {
+				const sandbox = createToolSandbox({
+					platform: "darwin",
+					homeDir: home,
+					sandboxExecPath: executable,
+					cacheDir: join(root, "cache"),
+					secretFiles: [secret],
+				}).sandbox as ToolSandbox;
+				const deny = (path: string) => `(deny file-read* (subpath ${JSON.stringify(path)}))`;
+				const unapproved = (await sandbox.wrapShell(sh, "true", workspace, {}, undefined)).args[1] as string;
+				expect(unapproved).toContain(deny(secret));
+				expect(unapproved).toContain(deny(join(home, ".git-credentials")));
+				const approved = (await sandbox.wrapShell(sh, "true", workspace, {}, { passCredentials: true }))
+					.args[1] as string;
+				expect(approved).toContain(deny(secret));
+				expect(approved).not.toContain(deny(join(home, ".git-credentials")));
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+	});
+
+	describe.skipIf(!realLinuxSandbox())("real bubblewrap with the proxy bridge", () => {
 		it("reaches the proxy, which refuses an unlisted host, and keeps read-only paths read-only", async () => {
 			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-real-"));
 			const cache = mkdtempSync(join(tmpdir(), "pi-sandbox-real-cache-"));
 			mkdirSync(join(workspace, ".git", "hooks"), { recursive: true });
 			try {
-				const selection = createToolSandbox({ allowedHosts: () => ["registry.npmjs.org"], cacheDir: cache });
+				const secret = join(cache, "auth.json");
+				writeFileSync(secret, "pi-secret");
+				const selection = createToolSandbox({
+					allowedHosts: () => ["registry.npmjs.org"],
+					cacheDir: cache,
+					secretFiles: [secret],
+				});
 				expect(selection.mode).toBe("bwrap");
 				const sandbox = selection.sandbox as ToolSandbox;
 				const output: string[] = [];
@@ -408,6 +490,7 @@ describe("tool sandbox", async () => {
 						"curl -sS -o /dev/null https://unlisted.invalid 2>&1 | head -1",
 						'mkdir -p "$npm_config_cache" && touch "$npm_config_cache/ok" && echo cache-writable',
 						"touch .git/hooks/pre-commit 2>/dev/null || echo hooks-read-only",
+						`echo "secret=[$(cat ${secret})]"`,
 					].join("\n"),
 					workspace,
 					{
@@ -421,6 +504,7 @@ describe("tool sandbox", async () => {
 				expect(text).toContain("403");
 				expect(text).toContain("cache-writable");
 				expect(text).toContain("hooks-read-only");
+				expect(text).toContain("secret=[]");
 			} finally {
 				rmSync(workspace, { recursive: true, force: true });
 				rmSync(cache, { recursive: true, force: true });

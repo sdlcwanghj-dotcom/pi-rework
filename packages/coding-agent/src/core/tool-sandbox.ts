@@ -5,7 +5,7 @@
  * is reported at startup, never silently assumed.
  */
 
-import { accessSync, constants, mkdirSync } from "node:fs";
+import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { spawnProcessSync } from "../utils/child-process.ts";
@@ -82,10 +82,44 @@ export interface ToolSandboxOptions {
 	cacheDir?: string;
 	/** Credential variables passed to every sandboxed call; read at each call. Default: none. */
 	passEnv?: () => readonly string[];
+	/** Files no shell command may read, approved or not, such as Pi's own `auth.json`. */
+	secretFiles?: readonly string[];
 }
 
 /** Credential directories under the home directory that a shell command must not read. */
 const MASKED_HOME_DIRS = [".ssh", ".aws", ".kube", ".gnupg", ".docker"];
+
+/**
+ * Files and folders under the home directory that hold tokens and passwords of other tools. They
+ * are hidden from calls no person approved, like credential variables: an approved `gh pr create`
+ * or `git push` over HTTPS still finds its login. Hiding `.npmrc` also hides a registry mirror set
+ * there; such a mirror then applies only to approved calls.
+ */
+const CREDENTIAL_HOME_PATHS = [
+	".npmrc",
+	".yarnrc.yml",
+	".pypirc",
+	".netrc",
+	".pgpass",
+	".git-credentials",
+	".config/git/credentials",
+	".config/gh",
+	".config/hub",
+	".cargo/credentials.toml",
+	".cargo/credentials",
+	".gem/credentials",
+	".composer/auth.json",
+	".config/composer/auth.json",
+	".config/gcloud",
+	".azure",
+	".terraform.d/credentials.tfrc.json",
+	".vault-token",
+	".s3cfg",
+	".boto",
+	".config/rclone/rclone.conf",
+	".config/op",
+	".password-store",
+];
 
 /** Create the strongest sandbox this platform can use, and say plainly when it has none. */
 export function createToolSandbox(options: ToolSandboxOptions = {}): ToolSandboxSelection {
@@ -98,12 +132,16 @@ export function createToolSandbox(options: ToolSandboxOptions = {}): ToolSandbox
 		allowedHosts: options.allowedHosts ?? (() => []),
 		passEnv: options.passEnv ?? (() => []),
 	};
+	const secrets: SecretPaths = {
+		always: options.secretFiles ?? [],
+		unlessApproved: CREDENTIAL_HOME_PATHS.map((path) => join(homeDir, path)),
+	};
 	if (platform === "linux") {
 		const bwrap = findOnPath("bwrap", env);
 		if (bwrap === undefined) return policyOnly("bubblewrap (bwrap) is not installed");
 		// Inside bwrap the command has its own network namespace; socat bridges its loopback port to the proxy socket.
 		const socat = findOnPath("socat", env);
-		const platform = bwrapPlatform(bwrap, socat, context.homeDir);
+		const platform = bwrapPlatform(bwrap, socat, context.homeDir, secrets);
 		const problem = probe(platform);
 		if (problem !== undefined)
 			return policyOnly(`bubblewrap is installed but cannot create a sandbox here (${problem})`);
@@ -123,7 +161,7 @@ export function createToolSandbox(options: ToolSandboxOptions = {}): ToolSandbox
 	if (platform === "darwin") {
 		const sandboxExec = options.sandboxExecPath ?? "/usr/bin/sandbox-exec";
 		if (!executableExists(sandboxExec)) return policyOnly("sandbox-exec is not available");
-		const platform = sandboxExecPlatform(sandboxExec, context.homeDir);
+		const platform = sandboxExecPlatform(sandboxExec, context.homeDir, secrets);
 		const problem = probe(platform);
 		if (problem !== undefined) return policyOnly(`sandbox-exec cannot create a sandbox here (${problem})`);
 		return {
@@ -157,6 +195,17 @@ interface SandboxContext {
 	cache: () => string | undefined;
 	allowedHosts: () => readonly string[];
 	passEnv: () => readonly string[];
+}
+
+/** Credential files a call must not read: some for every call, the rest unless a person approved it. */
+interface SecretPaths {
+	always: readonly string[];
+	unlessApproved: readonly string[];
+}
+
+/** The secret paths hidden from one call. */
+function hiddenSecrets(secrets: SecretPaths, permit: ToolExecutionPermit | undefined): string[] {
+	return permit?.passCredentials === true ? [...secrets.always] : [...secrets.always, ...secrets.unlessApproved];
 }
 
 /** How one call reaches the network: not at all, through the proxy, or directly. */
@@ -228,7 +277,12 @@ function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSa
 }
 
 /** Linux bubblewrap: host read-only, workspace read-write, private /tmp, credential directories empty. */
-function bwrapPlatform(bwrap: string, socat: string | undefined, homeDir: string): PlatformSandbox {
+function bwrapPlatform(
+	bwrap: string,
+	socat: string | undefined,
+	homeDir: string,
+	secrets: SecretPaths,
+): PlatformSandbox {
 	return {
 		mode: "bwrap",
 		proxyKind: socat === undefined ? undefined : "unix",
@@ -253,6 +307,13 @@ function bwrapPlatform(bwrap: string, socat: string | undefined, homeDir: string
 			}
 			// Mounted after the writable binds so they cover them; a missing path has nothing to protect yet.
 			for (const path of permit?.readOnlyPaths ?? []) args.push("--ro-bind-try", path, path);
+			// Last, so they also cover a secret inside a writable bind (a workspace in the home folder).
+			// An existing folder becomes an empty tmpfs, an existing file reads as empty.
+			for (const path of hiddenSecrets(secrets, permit)) {
+				const kind = pathKind(path);
+				if (kind === "directory") args.push("--tmpfs", path);
+				else if (kind === "file") args.push("--ro-bind", "/dev/null", path);
+			}
 			args.push("--chdir", writable, "--die-with-parent");
 			if (route.kind !== "full") args.push("--unshare-net");
 			const shellArgs = shellInvocation(shell, command);
@@ -284,7 +345,7 @@ function bridgeScript(socat: string): string {
 }
 
 /** macOS sandbox-exec: reads everywhere, writes only under approved paths, workspace, cache, and temp directories. */
-function sandboxExecPlatform(sandboxExec: string, homeDir: string): PlatformSandbox {
+function sandboxExecPlatform(sandboxExec: string, homeDir: string, secrets: SecretPaths): PlatformSandbox {
 	return {
 		mode: "sandbox-exec",
 		proxyKind: "tcp",
@@ -304,6 +365,8 @@ function sandboxExecPlatform(sandboxExec: string, homeDir: string): PlatformSand
 				...MASKED_HOME_DIRS.map(
 					(directory) => `(deny file-read* (subpath ${quoteSandboxString(join(homeDir, directory))}))`,
 				),
+				// A subpath rule covers the path itself, so it hides a file as well as a folder.
+				...hiddenSecrets(secrets, permit).map((path) => `(deny file-read* (subpath ${quoteSandboxString(path)}))`),
 				...(route.kind === "full" ? [] : ["(deny network*)"]),
 				...(route.kind === "proxy" && route.endpoint.kind === "tcp"
 					? [`(allow network-outbound (remote ip "localhost:${route.endpoint.port}"))`]
@@ -383,6 +446,15 @@ function executableExists(path: string): boolean {
 		return true;
 	} catch {
 		return false;
+	}
+}
+
+/** Whether a path is a folder, another existing entry (a file), or missing; a link counts as its target. */
+function pathKind(path: string): "directory" | "file" | "missing" {
+	try {
+		return statSync(path).isDirectory() ? "directory" : "file";
+	} catch {
+		return "missing";
 	}
 }
 
