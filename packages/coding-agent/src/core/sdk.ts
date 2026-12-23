@@ -493,6 +493,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				? undefined
 				: createToolSandbox({
 						allowedHosts: () => settingsManager.getSandboxAllowedDomains(),
+						passEnv: () => settingsManager.getSandboxPassEnv(),
 						cacheDir: join(agentDir, "sandbox-cache"),
 					}).sandbox),
 	});

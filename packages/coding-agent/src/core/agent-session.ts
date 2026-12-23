@@ -13,7 +13,8 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
 	type AfterToolCallContext,
@@ -143,6 +144,7 @@ import {
 	GitFileRewind,
 	type GitRewindHost,
 } from "./git-rewind.ts";
+import { globalInstallPaths } from "./global-install-paths.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { resolveToolFileEffects } from "./memory/file-effects.ts";
 import { readProjectMemory, renderProjectMemory } from "./memory/project-memory.ts";
@@ -638,6 +640,8 @@ export class AgentSession {
 	private _toolSandbox?: ToolSandbox;
 	/** What the policy allowed each running shell call to do beyond the sandbox default, by call id. */
 	private readonly _executionPermits = new Map<string, ToolExecutionPermit>();
+	/** Where each package manager's global install writes, by manager; asked on its first approval prompt. */
+	private readonly _globalInstallPathCache = new Map<string, readonly string[]>();
 	/** Rules the user chose to trust for this session only, alongside the project and global settings lists. */
 	private _sessionApprovalRules: ToolApprovalRule[] = [];
 	/** How the confirmation just answered by `_askToolDecision` ended, for the trace and run record. */
@@ -1290,7 +1294,7 @@ export class AgentSession {
 				decision = await this._confirmToolDecision(
 					tool,
 					input,
-					decision.reason,
+					this._confirmReason(policyDecision),
 					policyDecision.rule,
 					policyDecision.target,
 				);
@@ -1430,20 +1434,61 @@ export class AgentSession {
 		}
 		const rule = decision.rule;
 		const target = decision.target;
+		const outside =
+			rule === "dependency.install.global" && target?.command !== undefined
+				? this._globalInstallPaths(target.command)
+				: target?.path !== undefined && (rule === "outside.workspace" || rule === "delete")
+					? [target.path]
+					: [];
 		const permit: ToolExecutionPermit = {
-			...(rule === "network" || rule === "dependency.install" ? { allowNetwork: true } : {}),
-			...(target?.path !== undefined && (rule === "outside.workspace" || rule === "delete")
-				? { outsideWorkspace: [target.path] }
+			...(rule === "network" || rule === "dependency.install" || rule === "dependency.install.global"
+				? { allowNetwork: true }
 				: {}),
+			...(outside.length > 0 ? { outsideWorkspace: outside } : {}),
+			// A person saw this call, once or when saving the rule: it may use the user's tokens.
+			...(approval?.kind === "once" || approval?.kind === "rule" ? { passCredentials: true } : {}),
 		};
-		if (permit.allowNetwork === true || permit.outsideWorkspace !== undefined) {
-			this._executionPermits.set(toolCallId, permit);
-		}
+		if (Object.keys(permit).length > 0) this._executionPermits.set(toolCallId, permit);
 	}
 
-	/** Workspace files whose change would run code outside the sandbox later: git hooks and config, Pi's project settings. */
+	/**
+	 * Workspace paths whose change would run code or load instructions outside the sandbox later: git
+	 * hooks and config, Pi's project folder, and `.agents` (project skills). Linux can protect only a
+	 * path that exists, so the two folders are created empty first; git ignores empty folders, and an
+	 * empty project folder does not ask for project trust.
+	 */
 	private _sandboxReadOnlyPaths(): string[] {
-		return [join(this._cwd, ".git", "hooks"), join(this._cwd, ".git", "config"), join(this._cwd, CONFIG_DIR_NAME)];
+		const folders = [join(this._cwd, CONFIG_DIR_NAME), join(this._cwd, ".agents")];
+		if (this._toolSandbox?.mode === "bwrap") {
+			for (const folder of folders) {
+				try {
+					mkdirSync(folder, { recursive: true });
+				} catch {
+					// A folder that cannot be created here cannot be created by the command either.
+				}
+			}
+		}
+		return [join(this._cwd, ".git", "hooks"), join(this._cwd, ".git", "config"), ...folders];
+	}
+
+	/** The directories a global install by `manager` writes, asked once per session. */
+	private _globalInstallPaths(manager: string): readonly string[] {
+		let paths = this._globalInstallPathCache.get(manager);
+		if (paths === undefined) {
+			paths = globalInstallPaths(manager, process.env, homedir());
+			this._globalInstallPathCache.set(manager, paths);
+		}
+		return paths;
+	}
+
+	/** The text of an approval prompt; a global install also names the folders approval makes writable. */
+	private _confirmReason(decision: Extract<ToolPolicyDecision, { decision: "confirm" }>): string {
+		const manager = decision.target?.command;
+		if (decision.rule !== "dependency.install.global" || manager === undefined) return decision.reason;
+		const paths = this._globalInstallPaths(manager);
+		return paths.length === 0
+			? `${decision.reason}\nPi could not find where ${manager} installs; inside the sandbox the install will fail.`
+			: `${decision.reason}\nApproval makes these folders writable for this call: ${paths.join(", ")}`;
 	}
 
 	/**
@@ -5044,7 +5089,8 @@ export class AgentSession {
 						this._emit({ type: "bash_execution_update", id: options?.id, delta });
 					},
 					signal: abortController.signal,
-					permit: options?.permit?.(options.id ?? ""),
+					// The user typed this command, so it keeps their credentials.
+					permit: options?.permit?.(options.id ?? "") ?? { passCredentials: true },
 				},
 			);
 

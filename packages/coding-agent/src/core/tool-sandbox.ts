@@ -11,6 +11,7 @@ import { delimiter, join } from "node:path";
 import { spawnProcessSync } from "../utils/child-process.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { ShellConfig } from "../utils/shell.ts";
+import { sandboxEnv } from "./sandbox-env.ts";
 import { type SandboxProxy, type SandboxProxyEndpoint, startSandboxProxy } from "./sandbox-proxy.ts";
 
 /** How shell commands are confined. `policy-only` means only the deterministic policy applies. */
@@ -31,6 +32,11 @@ export interface ToolExecutionPermit {
 	 * sandbox later.
 	 */
 	readOnlyPaths?: readonly string[];
+	/**
+	 * Keep credential environment variables such as `GITHUB_TOKEN`. Set for calls a person approved,
+	 * once or through a saved rule, and for commands the user typed; other calls run without them.
+	 */
+	passCredentials?: boolean;
 }
 
 /** What startup should report about the sandbox. */
@@ -74,6 +80,8 @@ export interface ToolSandboxOptions {
 	allowedHosts?: () => readonly string[];
 	/** The writable directory package managers cache into. Default: `~/.cache/pi-sandbox`. */
 	cacheDir?: string;
+	/** Credential variables passed to every sandboxed call; read at each call. Default: none. */
+	passEnv?: () => readonly string[];
 }
 
 /** Credential directories under the home directory that a shell command must not read. */
@@ -88,6 +96,7 @@ export function createToolSandbox(options: ToolSandboxOptions = {}): ToolSandbox
 		homeDir,
 		cache: lazyDirectory(options.cacheDir ?? join(homeDir, ".cache", "pi-sandbox")),
 		allowedHosts: options.allowedHosts ?? (() => []),
+		passEnv: options.passEnv ?? (() => []),
 	};
 	if (platform === "linux") {
 		const bwrap = findOnPath("bwrap", env);
@@ -142,11 +151,12 @@ function policyOnly(reason: string): ToolSandboxSelection {
 	return { mode: "policy-only", diagnostic: policyOnlyDiagnostic(reason) };
 }
 
-/** What every sandbox of one selection shares: the home directory, the package cache, and the allowlist. */
+/** What every sandbox of one selection shares: the home directory, the package cache, and the user's lists. */
 interface SandboxContext {
 	homeDir: string;
 	cache: () => string | undefined;
 	allowedHosts: () => readonly string[];
+	passEnv: () => readonly string[];
 }
 
 /** How one call reaches the network: not at all, through the proxy, or directly. */
@@ -177,7 +187,7 @@ const BRIDGE_SOCKET = "/tmp/.pi-sandbox/proxy.sock";
 
 /**
  * Wrap a platform builder with what both platforms share: the lazily started proxy, the decision of
- * each call's network route, and the environment that points package caches and proxies.
+ * each call's network route, and the call's environment.
  */
 function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSandbox {
 	let proxy: Promise<SandboxProxy> | undefined;
@@ -200,39 +210,21 @@ function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSa
 			}
 			const cacheDir = context.cache();
 			const wrapped = platform.build({ shell, command, cwd, route, permit, cacheDir });
-			return { ...wrapped, env: sandboxEnv(env, cacheDir, route) };
+			const proxyPort =
+				route.kind !== "proxy" ? undefined : route.endpoint.kind === "tcp" ? route.endpoint.port : BRIDGE_PORT;
+			return {
+				...wrapped,
+				env: sandboxEnv(env, {
+					command,
+					permit,
+					cacheDir,
+					proxyPort,
+					passEnv: context.passEnv(),
+					homeDir: context.homeDir,
+				}),
+			};
 		},
 	};
-}
-
-/** Package managers' cache locations, all under one writable directory; the host's own caches stay read-only. */
-const CACHE_ENV: Readonly<Record<string, string>> = {
-	XDG_CACHE_HOME: "xdg",
-	npm_config_cache: "npm",
-	YARN_CACHE_FOLDER: "yarn",
-	BUN_INSTALL_CACHE_DIR: "bun",
-	PIP_CACHE_DIR: "pip",
-	UV_CACHE_DIR: "uv",
-	GOCACHE: "go-build",
-	GOMODCACHE: "go-mod",
-};
-
-/** Proxy variables that HTTP clients read. Node's own fetch reads them only with NODE_USE_ENV_PROXY. */
-const PROXY_ENV = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
-
-function sandboxEnv(env: NodeJS.ProcessEnv, cacheDir: string | undefined, route: NetworkRoute): NodeJS.ProcessEnv {
-	const result: NodeJS.ProcessEnv = { ...env };
-	if (cacheDir !== undefined) {
-		for (const [name, directory] of Object.entries(CACHE_ENV)) result[name] = join(cacheDir, directory);
-	}
-	if (route.kind !== "proxy") return result;
-	const port = route.endpoint.kind === "tcp" ? route.endpoint.port : BRIDGE_PORT;
-	for (const name of PROXY_ENV) result[name] = `http://127.0.0.1:${port}`;
-	result.NODE_USE_ENV_PROXY = "1";
-	// A host listed here would bypass the proxy and fail without a network; let every request use it.
-	delete result.NO_PROXY;
-	delete result.no_proxy;
-	return result;
 }
 
 /** Linux bubblewrap: host read-only, workspace read-write, private /tmp, credential directories empty. */

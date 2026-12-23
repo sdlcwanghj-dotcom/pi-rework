@@ -1,9 +1,12 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, type AgentTool, type AgentToolResult } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import type { ExtensionToolContext, ToolPolicy } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
@@ -809,7 +812,7 @@ describe("AgentSession safety approval interface", () => {
 
 		await harness.session.prompt("go");
 
-		expect(permits).toEqual([{ allowNetwork: true }, undefined]);
+		expect(permits).toEqual([{ allowNetwork: true, passCredentials: true }, undefined]);
 		expect(decisions(harness).map(({ decision, rule, approval }) => [decision, rule, approval?.kind])).toEqual([
 			["allow", "network", "rule"],
 			["allow", "workspace.read", undefined],
@@ -844,7 +847,7 @@ describe("AgentSession safety approval interface", () => {
 
 		await harness.session.prompt("go");
 
-		expect(permits).toEqual([{ outsideWorkspace: ["/etc/hosts"] }, undefined]);
+		expect(permits).toEqual([{ outsideWorkspace: ["/etc/hosts"], passCredentials: true }, undefined]);
 		expect(decisions(harness).map(({ decision, rule, approval }) => [decision, rule, approval?.kind])).toEqual([
 			["allow", "outside.workspace", "rule"],
 			["allow", "workspace.read", undefined],
@@ -915,8 +918,12 @@ describe("AgentSession safety approval interface", () => {
 				"/.git/hooks",
 				"/.git/config",
 				expect.stringMatching(/^\/\.pi/),
+				"/.agents",
 			]);
+			// Linux protects only a path that exists, so the folders were created before the call.
+			for (const folder of readOnly.slice(2)) expect(existsSync(folder), folder).toBe(true);
 			expect(toolSandbox.permits[0]?.allowNetwork).toBeUndefined();
+			expect(toolSandbox.permits[0]?.passCredentials).toBeUndefined();
 		});
 
 		it("runs a dependency install without asking only while the network allowlist is active", async () => {
@@ -1001,7 +1008,7 @@ describe("AgentSession safety approval interface", () => {
 			expect(decisions(harness)).toMatchObject([
 				{ decision: "allow", rule: "dependency.install", approval: { kind: "rule", scope: "session" } },
 			]);
-			expect(toolSandbox.permits).toEqual([{ allowNetwork: true }]);
+			expect(toolSandbox.permits).toEqual([{ allowNetwork: true, passCredentials: true }]);
 		});
 
 		it("does not bound a bash tool another source registered", async () => {
@@ -1028,6 +1035,69 @@ describe("AgentSession safety approval interface", () => {
 
 			expect(ran).toBe(false);
 			expect(decisions(harness)).toMatchObject([{ decision: "deny", rule: "non-interactive" }]);
+		});
+		it("lets a call a person approved keep the user's credentials", async () => {
+			const toolSandbox = recordingSandbox("allowlist");
+			const harness = await createHarness({
+				initialActiveToolNames: ["bash"],
+				useDefaultToolPolicy: true,
+				toolSandbox,
+			});
+			harnesses.push(harness);
+			await harness.session.bindExtensions({
+				mode: "tui",
+				uiContext: createTestUiContext({ select: async () => "Allow once" }),
+			});
+
+			await runBash(harness, "curl https://api.example.com");
+
+			expect(toolSandbox.permits).toEqual([{ allowNetwork: true, passCredentials: true }]);
+		});
+
+		it("asks before a global install and makes its install folders writable once approved", async () => {
+			const root = mkdtempSync(join(tmpdir(), "pi-global-npm-"));
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			writeFileSync(join(bin, "npm"), "#!/bin/sh\necho /opt/node\n");
+			chmodSync(join(bin, "npm"), 0o755);
+			vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+			try {
+				const toolSandbox = recordingSandbox("allowlist");
+				const harness = await createHarness({
+					initialActiveToolNames: ["bash"],
+					useDefaultToolPolicy: true,
+					toolSandbox,
+				});
+				harnesses.push(harness);
+				let prompt = "";
+				await harness.session.bindExtensions({
+					mode: "tui",
+					uiContext: createTestUiContext({
+						select: async (title) => {
+							prompt = title;
+							return "Allow once";
+						},
+					}),
+				});
+
+				await runBash(harness, "npm install -g typescript");
+
+				expect(prompt).toContain(
+					"Approval makes these folders writable for this call: /opt/node/lib/node_modules, /opt/node/bin",
+				);
+				expect(decisions(harness)).toMatchObject([
+					{ decision: "allow", rule: "dependency.install.global", approval: { kind: "once" } },
+				]);
+				expect(toolSandbox.permits).toEqual([
+					{
+						allowNetwork: true,
+						outsideWorkspace: ["/opt/node/lib/node_modules", "/opt/node/bin"],
+						passCredentials: true,
+					},
+				]);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+			}
 		});
 	});
 });

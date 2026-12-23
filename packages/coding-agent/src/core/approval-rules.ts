@@ -8,7 +8,7 @@ export type ToolApprovalScope = "session" | "project" | "global";
 export type { ToolApprovalTarget } from "./extensions/types.ts";
 
 /** Policy rules whose approval must name the path, command, or host it covers. */
-const RULES_REQUIRING_TARGET = new Set(["outside.workspace", "network", "delete"]);
+const RULES_REQUIRING_TARGET = new Set(["outside.workspace", "network", "delete", "dependency.install.global"]);
 
 /** A saved rule: a policy rule name, limited to one tool and, when the policy names one, one target. */
 export interface ToolApprovalRule {

@@ -34,6 +34,7 @@ export type ToolPolicyRule =
 	| "outside.workspace"
 	| "network"
 	| "dependency.install"
+	| "dependency.install.global"
 	| "credentials.env"
 	| "credentials.read"
 	| "privilege.elevation"
@@ -106,8 +107,10 @@ const PACKAGE_MANAGERS = new Set([
 	"npx",
 	"pnpm",
 	"yarn",
+	"bun",
 	"bunx",
 	"pip",
+	"pipx",
 	"pip3",
 	"uv",
 	"poetry",
@@ -224,6 +227,7 @@ const RULE_PRIORITY: Record<ToolPolicyRule, number> = {
 	"privilege.mode": 95,
 	"credentials.env": 90,
 	"credentials.read": 90,
+	"dependency.install.global": 85,
 	"dependency.install": 80,
 	network: 75,
 	"outside.workspace": 70,
@@ -521,6 +525,13 @@ function decideProgram(name: string, args: readonly string[], cwd: string, reaso
 		});
 	}
 	if (PACKAGE_MANAGERS.has(base)) {
+		if (isGlobalInstall(base, args)) {
+			return confirm(
+				"dependency.install.global",
+				`the command installs outside the workspace, for the whole machine: ${shown}${reasonSuffix}`,
+				{ command: base },
+			);
+		}
 		if (isInstall(base, args))
 			return confirm("dependency.install", `the command installs dependencies: ${shown}${reasonSuffix}`, {
 				command: base,
@@ -823,6 +834,36 @@ function isInstall(name: string, args: readonly string[]): boolean {
 	if (name === "nix") return args.some((arg) => NIX_INSTALL.has(arg));
 	if (name === "nix-env") return args.includes("-i") || args.includes("--install");
 	return args.some((arg) => verbs.has(arg.toLowerCase())) || (name === "go" && args[0] === "get");
+}
+
+/** Flags that make npm, pnpm, and bun install for the whole machine. */
+const GLOBAL_FLAGS = new Set(["-g", "--global", "--location=global"]);
+
+/** An install into a location every shell uses (a global prefix, `~/.cargo/bin`, Homebrew), not the workspace. */
+function isGlobalInstall(name: string, args: readonly string[]): boolean {
+	const verb = args[0]?.toLowerCase() ?? "";
+	switch (name) {
+		case "npm":
+		case "pnpm":
+		case "bun":
+			return isInstall(name, args) && args.some((arg) => GLOBAL_FLAGS.has(arg));
+		case "yarn":
+			return verb === "global";
+		case "cargo":
+		case "go":
+			return verb === "install";
+		case "pipx":
+			return ["install", "upgrade", "upgrade-all", "inject", "reinstall", "reinstall-all"].includes(verb);
+		case "uv":
+			return verb === "tool" && ["install", "upgrade"].includes(args[1]?.toLowerCase() ?? "");
+		case "pip":
+		case "pip3":
+			return verb === "install" && args.includes("--user");
+		case "brew":
+			return ["install", "upgrade", "reinstall", "tap"].includes(verb);
+		default:
+			return false;
+	}
 }
 
 function isSafePackageCommand(name: string, args: readonly string[]): boolean {

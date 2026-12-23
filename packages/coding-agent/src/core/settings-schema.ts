@@ -247,6 +247,12 @@ const SandboxSettingsSchema = Type.Object(
 				default: [...SETTINGS_DEFAULTS.sandbox.allowedDomains],
 			}),
 		),
+		passEnv: Type.Optional(
+			Type.Array(Type.String(), {
+				description:
+					"Credential environment variables (names containing KEY, SECRET, TOKEN, PASSWORD, or CREDENTIAL, and SSH_AUTH_SOCK) passed to every sandboxed shell call. Others reach only calls a person approved.",
+			}),
+		),
 	},
 	{ description: "Global setting only." },
 );

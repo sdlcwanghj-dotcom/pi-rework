@@ -1115,6 +1115,13 @@ export class SettingsManager {
 		return value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
 	}
 
+	/** Credential variables passed to every sandboxed shell call. Global only: a project cannot add to it. */
+	getSandboxPassEnv(): readonly string[] {
+		const value = this.globalSettings.sandbox?.passEnv;
+		if (!Array.isArray(value)) return [];
+		return value.filter((entry): entry is string => typeof entry === "string" && entry !== "");
+	}
+
 	setDefaultProjectTrust(defaultProjectTrust: DefaultProjectTrust): void {
 		this.globalSettings.defaultProjectTrust = defaultProjectTrust;
 		this.markModified("defaultProjectTrust");

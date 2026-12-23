@@ -98,6 +98,35 @@ describe("default tool policy", () => {
 		});
 	});
 
+	it("tells a global install from a workspace install, and names the package manager", () => {
+		const global = [
+			["npm install -g typescript", "npm"],
+			["npm i --global typescript", "npm"],
+			["pnpm add -g typescript", "pnpm"],
+			["bun add -g typescript", "bun"],
+			["yarn global add typescript", "yarn"],
+			["cargo install ripgrep", "cargo"],
+			["go install golang.org/x/tools/gopls@latest", "go"],
+			["pipx install black", "pipx"],
+			["uv tool install ruff", "uv"],
+			["pip install --user requests", "pip"],
+			["brew install jq", "brew"],
+		];
+		for (const [command, manager] of global) {
+			expect(decide(query("bash", { command })), command).toMatchObject({
+				decision: "confirm",
+				rule: "dependency.install.global",
+				target: { command: manager },
+			});
+		}
+		for (const command of ["npm install typescript", "bun install", "pnpm add typescript", "uv sync"]) {
+			expect(decide(query("bash", { command })), command).toMatchObject({
+				decision: "confirm",
+				rule: "dependency.install",
+			});
+		}
+	});
+
 	it("asks before sudo, permission changes, deletes, and destructive git", () => {
 		expect(decide(query("bash", { command: "sudo apt-get update" }))).toMatchObject({ decision: "confirm" });
 		expect(decide(query("bash", { command: "chmod 777 ./run.sh" }))).toMatchObject({

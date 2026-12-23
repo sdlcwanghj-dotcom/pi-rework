@@ -206,6 +206,7 @@ export async function createAgentSessionServices(
 	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
 	const sandbox = createToolSandbox({
 		allowedHosts: () => settingsManager.getSandboxAllowedDomains(),
+		passEnv: () => settingsManager.getSandboxPassEnv(),
 		cacheDir: join(agentDir, "sandbox-cache"),
 	});
 	diagnostics.push(sandbox.diagnostic);
