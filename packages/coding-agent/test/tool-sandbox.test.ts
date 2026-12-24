@@ -1,4 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -467,6 +477,170 @@ describe("tool sandbox", () => {
 		});
 	});
 
+	describe("read-only calls", () => {
+		it("overlays the workspace, hides the home folder, and has no network or package cache", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-ro-"));
+			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap, {
+				extraTools: ["socat"],
+				allowedHosts: ["registry.npmjs.org"],
+			});
+			mkdirSync(join(root, "home"), { recursive: true });
+			try {
+				const sandbox = selection.sandbox as ToolSandbox;
+				const wrapped = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"git status",
+					workspace,
+					{ PATH: "/usr/bin", GITHUB_TOKEN: "t" },
+					{ readOnly: true },
+				);
+				expect(valuesAfter(wrapped.args, "--tmp-overlay")).toEqual([workspace]);
+				expect(valuesAfter(wrapped.args, "--overlay-src")).toEqual([workspace]);
+				expect(valuesAfter(wrapped.args, "--tmpfs")).toContain(join(root, "home"));
+				expect(valuesAfter(wrapped.args, "--bind")).toEqual([]);
+				expect(wrapped.args).toContain("--unshare-net");
+				expect(wrapped.args).toContain("--unshare-pid");
+				expect(wrapped.env?.npm_config_cache).toBeUndefined();
+				expect(wrapped.env?.HTTPS_PROXY).toBeUndefined();
+				expect(wrapped.env?.GITHUB_TOKEN).toBeUndefined();
+				expect(wrapped.env?.GIT_OPTIONAL_LOCKS).toBe("0");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("keeps an offline call off the network and the package cache, with its workspace writable", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-offline-"));
+			const { selection, root } = fakeSelection("linux", "bwrap", fakeBwrap, {
+				extraTools: ["socat"],
+				allowedHosts: ["registry.npmjs.org"],
+			});
+			try {
+				const sandbox = selection.sandbox as ToolSandbox;
+				const wrapped = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"true",
+					workspace,
+					{},
+					{
+						offline: true,
+					},
+				);
+				expect(valuesAfter(wrapped.args, "--bind")).toEqual([workspace]);
+				expect(wrapped.args).toContain("--unshare-net");
+				expect(wrapped.env?.HTTPS_PROXY).toBeUndefined();
+				expect(wrapped.env?.npm_config_cache).toBeUndefined();
+				expect(wrapped.env?.GIT_OPTIONAL_LOCKS).toBe("0");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("mounts the workspace read-only where bwrap cannot overlay", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-ro-"));
+			const noOverlay = `#!/bin/sh
+case "$*" in *--tmp-overlay*) exit 1;; esac
+exit 0
+`;
+			const { selection, root } = fakeSelection("linux", "bwrap", noOverlay);
+			try {
+				const sandbox = selection.sandbox as ToolSandbox;
+				const wrapped = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"true",
+					workspace,
+					{},
+					{
+						readOnly: true,
+					},
+				);
+				expect(wrapped.args).not.toContain("--tmp-overlay");
+				expect(valuesAfter(wrapped.args, "--ro-bind")).toContain(workspace);
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+
+		it("refuses every write and the network in the macOS profile and hides the home folder's data", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-ro-"));
+			const { selection, root } = fakeSelection("darwin", "sandbox-exec", fakeBwrap);
+			try {
+				const sandbox = selection.sandbox as ToolSandbox;
+				const wrapped = await sandbox.wrapShell(
+					{ shell: "/bin/sh", args: ["-c"] },
+					"true",
+					workspace,
+					{},
+					{
+						readOnly: true,
+					},
+				);
+				const profile = wrapped.args[1] as string;
+				expect(profile).toContain('(deny file-write*) (allow file-write* (literal "/dev/null"))');
+				expect(profile).not.toContain("/private/tmp");
+				expect(profile).toContain(`(deny file-read-data (subpath ${JSON.stringify(join(root, "home"))}))`);
+				expect(profile).toContain(`(allow file-read-data (subpath ${JSON.stringify(workspace)})`);
+				expect(profile).toContain("(deny network*)");
+			} finally {
+				rmSync(root, { recursive: true, force: true });
+				rmSync(workspace, { recursive: true, force: true });
+			}
+		});
+	});
+
+	describe.skipIf(!realOverlaySandbox())("real bubblewrap read-only calls", () => {
+		it("discards workspace writes, hides the home folder but runs its tools, and has no network", async () => {
+			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-ro-real-"));
+			const home = mkdtempSync(join(tmpdir(), "pi-sandbox-ro-home-"));
+			try {
+				writeFileSync(join(workspace, "file.txt"), "original");
+				writeFileSync(join(home, ".bash_history"), "private");
+				const toolBin = join(home, ".local", "share", "tool", "v1", "bin");
+				mkdirSync(toolBin, { recursive: true });
+				writeFileSync(join(toolBin, "pi-tool"), "#!/bin/sh\necho tool-ran\n");
+				chmodSync(join(toolBin, "pi-tool"), 0o755);
+				mkdirSync(join(home, ".local", "bin"), { recursive: true });
+				symlinkSync("v1", join(home, ".local", "share", "tool", "current"));
+				symlinkSync("../share/tool/current/bin/pi-tool", join(home, ".local", "bin", "pi-tool"));
+				const selection = createToolSandbox({ homeDir: home, allowedHosts: () => ["registry.npmjs.org"] });
+				const sandbox = selection.sandbox as ToolSandbox;
+				const output: string[] = [];
+				const result = await createLocalShellOperations("bash", () => ({ shell: "/bin/sh", args: ["-c"] }), {
+					current: () => sandbox,
+				}).exec(
+					[
+						"echo changed > file.txt && cat file.txt",
+						"touch new.txt && echo created",
+						`cat ${join(home, ".bash_history")} 2>/dev/null || echo history-hidden`,
+						"pi-tool",
+						"curl -sS -m 3 -o /dev/null https://registry.npmjs.org 2>/dev/null || echo no-network",
+					].join("\n"),
+					workspace,
+					{
+						onData: (data) => output.push(data.toString()),
+						permit: { readOnly: true },
+						env: { PATH: `${join(home, ".local", "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+					},
+				);
+				const text = output.join("");
+				expect(result.exitCode).toBe(0);
+				expect(text).toContain("changed");
+				expect(text).toContain("created");
+				expect(text).toContain("history-hidden");
+				expect(text).toContain("tool-ran");
+				expect(text).toContain("no-network");
+				expect(readFileSync(join(workspace, "file.txt"), "utf-8")).toBe("original");
+				expect(existsSync(join(workspace, "new.txt"))).toBe(false);
+			} finally {
+				rmSync(workspace, { recursive: true, force: true });
+				rmSync(home, { recursive: true, force: true });
+			}
+		});
+	});
+
 	describe.skipIf(!realLinuxSandbox())("real bubblewrap with the proxy bridge", () => {
 		it("reaches the proxy, which refuses an unlisted host, and keeps read-only paths read-only", async () => {
 			const workspace = mkdtempSync(join(tmpdir(), "pi-sandbox-real-"));
@@ -519,4 +693,20 @@ function realLinuxSandbox(): boolean {
 	return ["bwrap", "socat", "curl"].every((name) =>
 		(process.env.PATH ?? "").split(":").some((directory) => directory !== "" && existsSync(join(directory, name))),
 	);
+}
+
+/** Whether this machine can run the real Linux sandbox with a throwaway overlay, and has curl to test it. */
+function realOverlaySandbox(): boolean {
+	if (!realLinuxSandbox()) return false;
+	const scratch = mkdtempSync(join(tmpdir(), "pi-sandbox-overlay-probe-"));
+	try {
+		const result = spawnSync(
+			"bwrap",
+			["--ro-bind", "/", "/", "--dev", "/dev", "--overlay-src", scratch, "--tmp-overlay", scratch, "--", "true"],
+			{ stdio: "ignore" },
+		);
+		return result.status === 0;
+	} finally {
+		rmSync(scratch, { recursive: true, force: true });
+	}
 }

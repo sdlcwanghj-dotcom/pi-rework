@@ -7,12 +7,14 @@ import { DELEGATE_LIMITS } from "./limits.ts";
 
 /** The `task` tool's one-line entry in the prompt's tool list. */
 export const TASK_SNIPPET =
-	"run read-only tasks in separate contexts (read, grep, find, ls) that return a conclusion, evidence paths, open questions, and unchecked parts";
+	"run read-only tasks in separate contexts (read, grep, find, ls, and a no-network shell that keeps no change where the platform has a sandbox) that return a conclusion, evidence paths, open questions, and unchecked parts";
 
 /** The default prompt's guidelines for `task`; every bullet names the tool. */
 export const TASK_GUIDELINES: readonly string[] = [
 	"Use task only when context isolation, true parallelism, or capability isolation is worth the separate context; read one or two files yourself instead.",
-	"Do not use task for a short question, for steps that are strictly ordered or share the same files, for anything that needs a question to the user or an approval, or when several workers would write the same workspace.",
+	"Do not use task for a short question, for steps that are strictly ordered or share the same files, or for anything that needs a question to the user or an approval.",
+	"Use task with mode worktree for a self-contained change you want back as one patch to review; apply the patch yourself with git apply only after reading it.",
+	"Give task tier fast to searches, surveys, and log reading; keep the default tier for judgement and changes.",
 	"Give every task of task a concrete goal, an explicit scope (`.` or one directory), and a stop condition, and pass budgets (tokens, toolCalls, timeSeconds) only when the defaults are too large.",
 	"Treat the result of task as input, not proof: verify findings that matter by reading the evidence paths the task returned.",
 ];
@@ -34,7 +36,9 @@ export function delegationSection(): string {
 		"- One or two files answer the question; read them yourself.",
 		"- The steps are strictly ordered, or they share the same files; run them yourself, in order.",
 		"- The task needs a question to the user or an approval; a delegate cannot ask, and its call that needs one is refused or stops there.",
-		"- Several workers would write the same workspace; `task` delegates are read-only and never write.",
+		"- Several worktree tasks would change the same files; their patches would conflict.",
+		"",
+		'A task is read-only by default. With `mode: "worktree"` it works in a private git worktree of the workspace as it is now and returns a patch you review and apply with `git apply`; nothing reaches the workspace before that.',
 		"",
 		`Every task of \`task\` declares its goal, its scope (\`.\` or one directory it may read), and its stop condition. Each task defaults to ${DELEGATE_LIMITS.maxTokens} tokens (input plus output of every request), ${DELEGATE_LIMITS.maxToolCalls} tool calls, and ${DELEGATE_LIMITS.timeoutMs / 1000} seconds; a task may request less, never more.`,
 		`One call runs at most ${DELEGATE_LIMITS.maxTasks} tasks, and at most ${DELEGATE_LIMITS.maxConcurrent} tasks run at once across the session; further tasks wait. A task stopped by a budget returns a partial result; a task cancelled with your run returns \`cancelled\` with what it had.`,

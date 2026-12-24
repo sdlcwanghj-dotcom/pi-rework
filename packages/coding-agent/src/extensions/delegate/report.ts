@@ -7,12 +7,15 @@
 import { relative } from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { TaskBudget } from "./limits.ts";
+import type { TaskTier } from "./models.ts";
+import type { TaskMode } from "./schema.ts";
+import type { TaskChanges } from "./worktree.ts";
 
 /** How a task ended. `partial` means a budget stopped it before it finished. */
 export type TaskStatus = "completed" | "partial" | "cancelled" | "failed";
 
 /** Why a run ended besides writing a final report. */
-export type StopReason = "tokens" | "toolCalls" | "time" | "cancelled" | "error";
+export type StopReason = "tokens" | "toolCalls" | "time" | "cost" | "cancelled" | "error";
 
 /** What one task cost. Token counts are the provider's, summed over its requests. */
 export interface TaskUsage {
@@ -35,6 +38,12 @@ export interface TaskResult {
 	goal: string;
 	scope: string;
 	model: string;
+	tier: TaskTier;
+	/** Why the task ran on another model than its tier's, when it did. */
+	modelNote?: string;
+	mode: TaskMode;
+	/** A worktree task's changes, when it got far enough to have a worktree. */
+	changes?: TaskChanges;
 	budget: TaskBudget;
 	status: TaskStatus;
 	stopReason?: StopReason;
@@ -75,7 +84,10 @@ export interface ReportInput {
 	cwd: string;
 	usage: TaskUsage;
 	model: string;
-	task: { index: number; goal: string; scope: string };
+	tier: TaskTier;
+	modelNote?: string;
+	changes?: TaskChanges;
+	task: { index: number; goal: string; scope: string; mode: TaskMode };
 }
 
 function section(block: string, name: string): string | undefined {
@@ -159,6 +171,10 @@ export function buildTaskResult(input: ReportInput): TaskResult {
 		goal: input.task.goal,
 		scope: input.task.scope,
 		model: input.model,
+		tier: input.tier,
+		...(input.modelNote ? { modelNote: input.modelNote } : {}),
+		mode: input.task.mode,
+		...(input.changes ? { changes: input.changes } : {}),
 		budget: input.budget,
 		status: input.status,
 		...(input.stopReason ? { stopReason: input.stopReason } : {}),
@@ -182,11 +198,29 @@ function stopText(result: TaskResult): string {
 			return `tool-call budget (${result.budget.maxToolCalls}) exhausted`;
 		case "time":
 			return `time budget (${result.budget.timeoutMs / 1000}s) exhausted`;
+		case "cost":
+			return result.budget.maxCost === undefined
+				? "the session's delegate cost limit is used up"
+				: `cost budget ($${result.budget.maxCost}) exhausted`;
 		case "cancelled":
 			return "cancelled with the parent";
 		case "error":
 			return `error: ${result.error ?? "unknown error"}`;
 	}
+}
+
+/** A worktree task's changes for the parent model: the files, and how to review and apply the patch. */
+function changesLines(result: TaskResult): string[] {
+	if (result.mode !== "worktree") return [];
+	const changes = result.changes;
+	if (changes === undefined) return ["Changes: none (the task's worktree could not be created or read)"];
+	if (changes.patch === undefined) return ["Changes: none"];
+	return [
+		`Changes (${changes.files.length} files, against checkpoint ${changes.base.slice(0, 12)}):`,
+		...changes.files.map((file) => `- ${file.status} ${file.path}`),
+		`Patch: ${changes.patch}`,
+		`Nothing is applied yet. Read the patch, then apply it with \`git -C ${changes.toplevel} apply ${changes.patch}\`, or leave it.`,
+	];
 }
 
 /** Render all tasks of one call as text for the parent model, in task order. */
@@ -195,13 +229,15 @@ export function renderTaskResults(results: readonly TaskResult[], trace: string)
 		const stopped = result.stopReason ? ` (${stopText(result)})` : "";
 		const { usage } = result;
 		const lines = [
-			`[${result.index}] ${result.status.toUpperCase()}${stopped} | scope: ${result.scope} | model: ${result.model}`,
+			`[${result.index}] ${result.status.toUpperCase()}${stopped} | scope: ${result.scope} | model: ${result.model} (tier ${result.tier})`,
+			...(result.modelNote ? [`Model note: ${result.modelNote}`] : []),
 			`Goal: ${result.goal}`,
 			`Conclusion: ${result.conclusion}`,
 			`Evidence paths:${result.evidencePaths.length > 0 ? `\n${result.evidencePaths.map((path) => `- ${path}`).join("\n")}` : " (none)"}`,
 			`Open questions:${result.openQuestions.length > 0 ? `\n${result.openQuestions.map((item) => `- ${item}`).join("\n")}` : " (none)"}`,
 			`Unchecked:${result.unchecked.length > 0 ? `\n${result.unchecked.map((item) => `- ${item}`).join("\n")}` : " (none)"}`,
-			`Usage: ${usage.totalTokens} tokens (in ${usage.input}, out ${usage.output}), ${usage.requests} requests, ${usage.toolCalls} tool calls, ${usage.durationMs}ms`,
+			...changesLines(result),
+			`Usage: ${usage.totalTokens} tokens (in ${usage.input}, out ${usage.output}), $${usage.cost.toFixed(4)}, ${usage.requests} requests, ${usage.toolCalls} tool calls, ${usage.durationMs}ms`,
 		];
 		return lines.join("\n");
 	});

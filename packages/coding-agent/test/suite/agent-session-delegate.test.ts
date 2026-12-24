@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +26,7 @@ import type { ExtensionBindings } from "../../src/core/agent-session.ts";
 import type { ToolPolicy } from "../../src/core/extensions/types.ts";
 import { readRecordedFileEffects } from "../../src/core/memory/task-memory.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import type { ToolExecutionPermit, ToolSandbox } from "../../src/core/tool-sandbox.ts";
 import { createDelegateExtension } from "../../src/extensions/delegate/index.ts";
 import { READ_ONLY_TOOLS, resolveScopeRoot, resolveTaskBudget } from "../../src/extensions/delegate/limits.ts";
 import {
@@ -203,7 +214,8 @@ describe("read-only delegate", () => {
 		expect(parentPrompt).toContain("One or two files");
 		expect(parentPrompt).toContain("strictly ordered");
 		expect(parentPrompt).toContain("approval");
-		expect(parentPrompt).toContain("write the same workspace");
+		expect(parentPrompt).toContain("change the same files");
+		expect(parentPrompt).toContain(`mode: "worktree"`);
 
 		// The parent transcript has the task result, not the child's read.
 		expect(
@@ -516,9 +528,9 @@ describe("read-only delegate", () => {
 		expect(task.status).toBe("partial");
 		expect(task.stopReason).toBe("toolCalls");
 		expect(task.usage.toolCalls).toBe(1);
+		// The child's own hook refuses the second call before the parent's policy, so only the first is recorded.
 		const calls = result.nestedCalls?.calls ?? [];
-		expect(calls.map((call) => call.status)).toEqual(["ok", "error"]);
-		expect(calls[1]?.error).toContain("tool-call budget");
+		expect(calls.map((call) => call.status)).toEqual(["ok"]);
 	});
 
 	it("returns a partial result when the token budget is exhausted", async () => {
@@ -746,6 +758,12 @@ describe("read-only delegate", () => {
 			maxToolCalls: 20,
 			timeoutMs: 60_000,
 		});
+		// A cost budget is the lowest of the request and the settings' cap; neither means none.
+		expect(resolveTaskBudget({}).maxCost).toBeUndefined();
+		expect(resolveTaskBudget({ costUsd: 0.5 }).maxCost).toBe(0.5);
+		expect(resolveTaskBudget({ costUsd: 0.5 }, 0.2).maxCost).toBe(0.2);
+		expect(resolveTaskBudget({ costUsd: 0.1 }, 0.2).maxCost).toBe(0.1);
+		expect(resolveTaskBudget({}, 0.2).maxCost).toBe(0.2);
 		expect(resolveScopeRoot(".", harnessCwd())).toBe(harnessCwd());
 		expect(() => resolveScopeRoot("..", harnessCwd())).toThrow("inside the workspace");
 		expect(() => resolveScopeRoot("/tmp", harnessCwd())).toThrow("inside the workspace");
@@ -779,10 +797,12 @@ describe("read-only delegate", () => {
 			"evidencePaths",
 			"goal",
 			"index",
+			"mode",
 			"model",
 			"openQuestions",
 			"scope",
 			"status",
+			"tier",
 			"unchecked",
 			"usage",
 		];
@@ -798,7 +818,8 @@ describe("read-only delegate", () => {
 				cwd: "/workspace",
 				usage,
 				model: "faux/model",
-				task: { index: 1, goal: "Goal", scope: "." },
+				tier: "default",
+				task: { index: 1, goal: "Goal", scope: ".", mode: "read-only" },
 			});
 			const restored = roundTrip(result);
 			expect(restored).toEqual(result);
@@ -859,6 +880,477 @@ describe("read-only delegate", () => {
 		await Promise.all(runs);
 		expect(maxActive).toBe(2);
 		expect(active).toBe(0);
+	});
+});
+
+describe("delegate model tiers and cost limits", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	async function tierHarness(
+		settings: NonNullable<Parameters<typeof createHarness>[0]>["settings"] = {},
+	): Promise<Harness> {
+		const harness = await createHarness({
+			provider: "faux-tier",
+			models: [{ id: "big" }, { id: "small" }],
+			settings,
+			initialActiveToolNames: DELEGATE_TOOLS,
+			extensionFactories: [createDelegateExtension()],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		return harness;
+	}
+
+	function tierCall(tier: "default" | "fast"): ReturnType<typeof fauxAssistantMessage> {
+		return fauxAssistantMessage(
+			[fauxToolCall("task", { tasks: [{ goal: "Survey", scope: ".", stop: "Stop at once.", tier }] })],
+			{ stopReason: "toolUse" },
+		);
+	}
+
+	it("runs a fast-tier task on delegate.fastModel and records its usage under that model", async () => {
+		const harness = await tierHarness({ delegate: { fastModel: "faux-tier/small" } });
+		harness.setResponses([tierCall("fast"), fauxAssistantMessage(report("Surveyed.")), fauxAssistantMessage("done")]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task).toMatchObject({ status: "completed", model: "faux-tier/small", tier: "fast" });
+		expect(task.modelNote).toBeUndefined();
+		const usage = harness.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "usage" && entry.kind === "subagent");
+		expect(usage).toEqual([expect.objectContaining({ provider: "faux-tier", model: "small" })]);
+	});
+
+	it("repeats a request that failed with a transient provider error, like the parent session", async () => {
+		const harness = await tierHarness({ retry: { baseDelayMs: 1 } });
+		harness.setResponses([
+			tierCall("default"),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "read ECONNRESET" }),
+			fauxAssistantMessage(report("Survived the reset.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task).toMatchObject({ status: "completed", conclusion: "Survived the reset." });
+		expect(task.error).toBeUndefined();
+	});
+
+	it("fails the task on a transient provider error when retries are off, and never on a permanent one", async () => {
+		for (const [settings, errorMessage] of [
+			[{ retry: { enabled: false } }, "read ECONNRESET"],
+			[{ retry: { baseDelayMs: 1 } }, "401 invalid api key"],
+		] as const) {
+			const harness = await tierHarness(settings);
+			harness.setResponses([
+				tierCall("default"),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+				fauxAssistantMessage(report("Should not run.")),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("delegate");
+
+			expect(detailsOf(getToolResult(harness, "task")).tasks[0], errorMessage).toMatchObject({
+				status: "failed",
+				stopReason: "error",
+				error: errorMessage,
+			});
+		}
+	});
+
+	it("runs a default-tier task on the parent's model", async () => {
+		const harness = await tierHarness({ delegate: { fastModel: "faux-tier/small" } });
+		harness.setResponses([
+			tierCall("default"),
+			fauxAssistantMessage(report("Judged.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(detailsOf(getToolResult(harness, "task")).tasks[0]).toMatchObject({
+			model: "faux-tier/big",
+			tier: "default",
+		});
+	});
+
+	it("falls back to the parent's model with a note when the fast model is unset or unknown", async () => {
+		for (const settings of [{}, { delegate: { fastModel: "faux-tier/missing" } }]) {
+			const harness = await tierHarness(settings);
+			harness.setResponses([
+				tierCall("fast"),
+				fauxAssistantMessage(report("Surveyed.")),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("delegate");
+
+			const result = getToolResult(harness, "task");
+			const task = detailsOf(result).tasks[0];
+			expect(task).toMatchObject({ status: "completed", model: "faux-tier/big", tier: "fast" });
+			expect(task.modelNote).toContain("ran on the parent's model");
+			expect(contentText(result.content)).toContain("Model note:");
+		}
+	});
+
+	it("refuses a task once the session's delegate cost limit is used up, without a request", async () => {
+		const harness = await tierHarness({ delegate: { maxCostPerSession: 0.01 } });
+		const spent = zeroUsage();
+		spent.cost.total = 0.02;
+		harness.sessionManager.appendUsage("subagent", "faux-tier", "big", spent, "trace earlier task 1 completed");
+		harness.setResponses([tierCall("default"), fauxAssistantMessage("done")]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task).toMatchObject({
+			status: "failed",
+			stopReason: "cost",
+			usage: expect.objectContaining({ requests: 0 }),
+		});
+		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("gives a task the cost the session limit has left as its cost budget", async () => {
+		const harness = await tierHarness({ delegate: { maxCostPerTask: 0.5, maxCostPerSession: 1 } });
+		const spent = zeroUsage();
+		spent.cost.total = 0.75;
+		harness.sessionManager.appendUsage("subagent", "faux-tier", "big", spent);
+		harness.setResponses([tierCall("default"), fauxAssistantMessage(report("Done.")), fauxAssistantMessage("done")]);
+		await harness.session.prompt("delegate");
+
+		expect(detailsOf(getToolResult(harness, "task")).tasks[0].budget.maxCost).toBe(0.25);
+	});
+});
+
+describe("delegate worktree tasks", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	/** A harness whose workspace is a git repository with one commit and one uncommitted change. */
+	async function worktreeHarness(
+		sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[],
+		options: Parameters<typeof createHarness>[0] = {},
+	): Promise<Harness> {
+		const harness = await createHarness({
+			initialActiveToolNames: DELEGATE_TOOLS,
+			extensionFactories: [createDelegateExtension()],
+			toolSandbox: recordingSandbox(sandboxCalls),
+			useDefaultToolPolicy: true,
+			...options,
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({});
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", harness.tempDir, "-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+		git("init", "--quiet");
+		mkdirSync(join(harness.tempDir, "src"), { recursive: true });
+		writeFileSync(join(harness.tempDir, "src", "app.ts"), "export const answer = 41;\n");
+		git("add", "-A");
+		git("commit", "--quiet", "-m", "init");
+		// Uncommitted: the worktree starts from a checkpoint, so the child sees it.
+		writeFileSync(join(harness.tempDir, "src", "app.ts"), "export const answer = 42;\n");
+		return harness;
+	}
+
+	function worktreeTask(): ReturnType<typeof fauxAssistantMessage> {
+		return fauxAssistantMessage(
+			[
+				fauxToolCall("task", {
+					tasks: [{ goal: "Add a helper", scope: ".", stop: "Stop after it.", mode: "worktree" }],
+				}),
+			],
+			{ stopReason: "toolUse" },
+		);
+	}
+
+	function childCall(name: string, args: Parameters<typeof fauxToolCall>[1]): ReturnType<typeof fauxAssistantMessage> {
+		return fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+	}
+
+	function worktrees(harness: Harness): string {
+		return execFileSync("git", ["-C", harness.tempDir, "worktree", "list"]).toString();
+	}
+
+	it("writes in a worktree from the current workspace and returns a patch, leaving the workspace unchanged", async () => {
+		const harness = await worktreeHarness([]);
+		let seen = "";
+		harness.setResponses([
+			worktreeTask(),
+			childCall("read", { path: "src/app.ts" }),
+			(context: TranscriptContext) => {
+				seen = lastToolResultText(context);
+				return childCall("edit", { path: "src/app.ts", edits: [{ oldText: "42", newText: "43" }] });
+			},
+			childCall("write", { path: "src/helper.ts", content: "export const helper = 1;\n" }),
+			fauxAssistantMessage(report("Added the helper.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(seen).toContain("answer = 42");
+		const result = getToolResult(harness, "task");
+		const task = detailsOf(result).tasks[0];
+		expect(task).toMatchObject({ status: "completed", mode: "worktree" });
+		expect(task.changes?.files).toEqual([
+			{ status: "M", path: "src/app.ts" },
+			{ status: "A", path: "src/helper.ts" },
+		]);
+		expect(contentText(result.content)).toContain("Nothing is applied yet");
+		expect(readFileSync(join(harness.tempDir, "src", "app.ts"), "utf-8")).toBe("export const answer = 42;\n");
+		expect(existsSync(join(harness.tempDir, "src", "helper.ts"))).toBe(false);
+		expect(worktrees(harness).trim().split("\n")).toHaveLength(1);
+		const decisions = harness
+			.eventsOfType("tool_policy_decision")
+			.filter((event) => event.source === "agent" && (event.toolName === "edit" || event.toolName === "write"));
+		expect(decisions.map((event) => event.decision)).toEqual(["allow", "allow"]);
+
+		execFileSync("git", ["-C", harness.tempDir, "apply", task.changes?.patch as string]);
+		expect(readFileSync(join(harness.tempDir, "src", "app.ts"), "utf-8")).toBe("export const answer = 43;\n");
+		expect(readFileSync(join(harness.tempDir, "src", "helper.ts"), "utf-8")).toBe("export const helper = 1;\n");
+	});
+
+	it("refuses writes that leave the worktree, directly or through the linked node_modules", async () => {
+		const harness = await worktreeHarness([]);
+		mkdirSync(join(harness.tempDir, "node_modules", "dep"), { recursive: true });
+		writeFileSync(join(harness.tempDir, "node_modules", "dep", "index.js"), "original");
+		harness.setResponses([
+			worktreeTask(),
+			childCall("write", { path: "../escape.txt", content: "x" }),
+			childCall("write", { path: "node_modules/dep/index.js", content: "changed" }),
+			fauxAssistantMessage(report("Both writes were refused.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task.changes?.files).toEqual([]);
+		expect(readFileSync(join(harness.tempDir, "node_modules", "dep", "index.js"), "utf-8")).toBe("original");
+		expect(existsSync(join(harness.tempDir, "..", "escape.txt"))).toBe(false);
+	});
+
+	it("returns the patch when the parent's .gitignore ignores the linked node_modules", async () => {
+		const harness = await worktreeHarness([]);
+		mkdirSync(join(harness.tempDir, "node_modules", "dep"), { recursive: true });
+		writeFileSync(join(harness.tempDir, ".gitignore"), "node_modules\n");
+		harness.setResponses([
+			worktreeTask(),
+			childCall("read", { path: "node_modules/dep" }),
+			childCall("write", { path: "src/helper.ts", content: "export const helper = 1;\n" }),
+			fauxAssistantMessage(report("Added the helper.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task.status).toBe("completed");
+		// The uncommitted .gitignore is in the checkpoint, so only the child's file is a change.
+		expect(task.changes?.files).toEqual([{ status: "A", path: "src/helper.ts" }]);
+		expect(existsSync(join(harness.tempDir, "node_modules", "dep"))).toBe(true);
+	});
+
+	it("runs the worktree shell offline in the worktree and refuses the network without asking", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const harness = await worktreeHarness(sandboxCalls);
+		harness.setResponses([
+			worktreeTask(),
+			childCall("bash", { command: "rm -rf src/app.ts" }),
+			childCall("bash", { command: "curl https://example.com" }),
+			fauxAssistantMessage(report("Ran the shell.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(sandboxCalls).toEqual([{ command: "rm -rf src/app.ts", permit: { offline: true } }]);
+		const decisions = harness
+			.eventsOfType("tool_policy_decision")
+			.filter((event) => event.toolName === "bash" && event.source === "agent");
+		expect(decisions.map((event) => [event.decision, event.approval?.kind])).toEqual([
+			["allow", "worktree"],
+			["deny", undefined],
+		]);
+	});
+
+	it("fails a worktree task without a sandbox, before creating a worktree", async () => {
+		const harness = await worktreeHarness([], { toolSandbox: undefined });
+		harness.setResponses([worktreeTask(), fauxAssistantMessage("done")]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task).toMatchObject({ status: "failed", mode: "worktree" });
+		expect(task.error).toContain("shell sandbox");
+		expect(worktrees(harness).trim().split("\n")).toHaveLength(1);
+	});
+});
+
+/** A sandbox that records each call's command and permit and runs a harmless echo in its place. */
+function recordingSandbox(calls: { command: string; permit: ToolExecutionPermit | undefined }[]): ToolSandbox {
+	return {
+		mode: "bwrap",
+		defaultNetwork: () => "none",
+		async wrapShell(_shell, command, _cwd, _env, permit) {
+			calls.push({ command, permit });
+			return { command: "/bin/sh", args: ["-c", "echo sandboxed"] };
+		},
+	};
+}
+
+describe("delegate read-only shell", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	async function shellHarness(
+		sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[],
+		options: Parameters<typeof createHarness>[0] = {},
+		bindings: ExtensionBindings = {},
+	): Promise<Harness> {
+		const harness = await createHarness({
+			initialActiveToolNames: [...DELEGATE_TOOLS, "bash"],
+			extensionFactories: [createDelegateExtension()],
+			toolSandbox: recordingSandbox(sandboxCalls),
+			useDefaultToolPolicy: true,
+			...options,
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions(bindings);
+		return harness;
+	}
+
+	function shellCalls(...commands: string[]): ReturnType<typeof fauxAssistantMessage>[] {
+		return commands.map((command) =>
+			fauxAssistantMessage([fauxToolCall("bash", { command })], { stopReason: "toolUse" }),
+		);
+	}
+
+	it("gives the child a bash tool and names it in the child's prompt", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const harness = await shellHarness(sandboxCalls);
+		let childTools: string[] = [];
+		let childPrompt = "";
+		harness.setResponses([
+			taskCall("."),
+			(context: TranscriptContext) => {
+				childTools = getCurrentTools(context.messages).map((tool) => tool.name);
+				childPrompt = systemPrompt(context);
+				return fauxAssistantMessage(report("Nothing run."));
+			},
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(childTools).toEqual([...READ_ONLY_TOOLS, "bash"]);
+		expect(childPrompt).toContain("has no network, and keeps no change");
+	});
+
+	it("runs write-only confirmations without asking, with the read-only permit and no checkpoint", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const mayWrite: string[] = [];
+		const harness = await shellHarness(sandboxCalls, {
+			extensionFactories: [
+				createDelegateExtension(),
+				(pi) => {
+					pi.on("pre_tool_may_write", (event) => {
+						mayWrite.push(event.toolCallId);
+					});
+				},
+			],
+		});
+		harness.setResponses([
+			taskCall("."),
+			...shellCalls("git log --oneline -3", "rm -rf build", "python3 check.py"),
+			fauxAssistantMessage(report("Ran three commands.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(sandboxCalls.map((call) => call.command)).toEqual([
+			"git log --oneline -3",
+			"rm -rf build",
+			"python3 check.py",
+		]);
+		expect(sandboxCalls.every((call) => call.permit?.readOnly === true)).toBe(true);
+		expect(sandboxCalls.every((call) => Object.keys(call.permit ?? {}).length === 1)).toBe(true);
+		const decisions = harness
+			.eventsOfType("tool_policy_decision")
+			.filter((event) => event.toolName === "bash" && event.source === "agent");
+		expect(decisions.map((event) => event.decision)).toEqual(["allow", "allow", "allow"]);
+		expect(decisions.slice(1).map((event) => event.approval)).toEqual([{ kind: "read-only" }, { kind: "read-only" }]);
+		expect(mayWrite).toEqual([]);
+		const effects = [...readRecordedFileEffects(harness.sessionManager.getBranch()).values()];
+		expect(effects.some((effect) => effect.toolName === "bash")).toBe(false);
+		expect(getToolResult(harness, "task").nestedCalls?.calls.map((call) => call.status)).toEqual(["ok", "ok", "ok"]);
+	});
+
+	it("refuses network and credential commands without asking a person, even interactively", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const prompts: string[] = [];
+		const harness = await shellHarness(
+			sandboxCalls,
+			{},
+			{
+				mode: "tui",
+				uiContext: createTestUiContext({
+					select: async (title) => {
+						prompts.push(title);
+						return "Allow once";
+					},
+				}),
+			},
+		);
+		harness.setResponses([
+			taskCall("."),
+			...shellCalls("curl https://example.com", "cat ~/.ssh/id_rsa"),
+			(context: TranscriptContext) => {
+				expect(lastToolResultText(context)).toContain("read-only shell has no network");
+				return fauxAssistantMessage(report("Both commands were refused."));
+			},
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		expect(prompts).toEqual([]);
+		expect(sandboxCalls).toEqual([]);
+		const decisions = harness
+			.eventsOfType("tool_policy_decision")
+			.filter((event) => event.toolName === "bash" && event.source === "agent");
+		expect(decisions.map((event) => event.decision)).toEqual(["deny", "deny"]);
+	});
+
+	it("counts shell calls against the task's tool-call budget", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const harness = await shellHarness(sandboxCalls);
+		harness.setResponses([
+			taskCall(".", { toolCalls: 1 }),
+			...shellCalls("git status", "git log"),
+			fauxAssistantMessage(report("Partial.")),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("delegate");
+
+		const task = detailsOf(getToolResult(harness, "task")).tasks[0];
+		expect(task.stopReason).toBe("toolCalls");
+		expect(sandboxCalls.map((call) => call.command)).toEqual(["git status"]);
+	});
+
+	it("keeps the parent's own bash on the session's permits", async () => {
+		const sandboxCalls: { command: string; permit: ToolExecutionPermit | undefined }[] = [];
+		const harness = await shellHarness(sandboxCalls);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "python3 check.py" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("run it");
+
+		expect(sandboxCalls).toHaveLength(1);
+		expect(sandboxCalls[0]?.permit?.readOnly).toBeUndefined();
 	});
 });
 

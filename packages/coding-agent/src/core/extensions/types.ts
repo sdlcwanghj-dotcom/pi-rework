@@ -403,6 +403,17 @@ export interface ExtensionContext {
 	getSystemPrompt(): string;
 }
 
+/** Options for {@link ExtensionToolContext.runWithParent}. */
+export interface RunWithParentOptions {
+	/**
+	 * A folder the child works in instead of the workspace, such as a git worktree of its own. Every
+	 * call of the child is decided against it, without a person: paths must stay inside it, a
+	 * confirmation whose only consequence is a write runs, any other is refused, and a shell call
+	 * runs only with {@link ExtensionToolContext.worktreeShell} of the same folder.
+	 */
+	worktree?: string;
+}
+
 /** Options for {@link ExtensionToolContext.executeTool}. */
 export interface ExecuteToolOptions {
 	/** Defaults to the calling tool's signal. */
@@ -444,7 +455,22 @@ export interface ExtensionToolContext extends ExtensionContext {
 	 * `runWithParent`; their calls appear interleaved in the parent result's `nestedCalls`, told apart
 	 * by `agentId`.
 	 */
-	runWithParent<T>(agent: Agent, run: () => Promise<T>, name?: string): Promise<T>;
+	runWithParent<T>(agent: Agent, run: () => Promise<T>, name?: string, options?: RunWithParentOptions): Promise<T>;
+	/**
+	 * A `bash` tool for a child agent run with {@link runWithParent}, for a child with no person to
+	 * ask. Every call runs in the shell sandbox and changes nothing on the host: workspace writes are
+	 * discarded when the command ends (Linux) or refused (macOS), the home folder is hidden except
+	 * the user's tools, and there is no network and no credential. The session decides its calls
+	 * without asking: a confirmation whose consequence is only a write runs, any other is refused.
+	 * Undefined where the platform has no sandbox.
+	 */
+	readOnlyShell(): AgentTool | undefined;
+	/**
+	 * A `bash` tool for a child agent run with {@link runWithParent} and `options.worktree` set to
+	 * `worktree`. Every call runs in the shell sandbox with `worktree` as its only writable folder,
+	 * with no network and no credential. Undefined where the platform has no sandbox.
+	 */
+	worktreeShell(worktree: string): AgentTool | undefined;
 	/**
 	 * Run another tool. The call gets the id `<calling id>/<n>`, and the `tool_call`, `tool_result`,
 	 * and `tool_execution_*` events carry `parentToolCallId`. It does not appear in the transcript;
@@ -2534,7 +2560,12 @@ export interface ExtensionContextActions {
 		agent: Agent,
 		run: () => Promise<T>,
 		agentId: string,
+		options?: RunWithParentOptions,
 	) => Promise<T>;
+	/** Backs `ExtensionToolContext.readOnlyShell()`. Without it, there is no read-only shell. */
+	createReadOnlyShell?: () => AgentTool | undefined;
+	/** Backs `ExtensionToolContext.worktreeShell()`. Without it, there is no worktree shell. */
+	createWorktreeShell?: (worktree: string) => AgentTool | undefined;
 }
 
 /**

@@ -127,6 +127,22 @@ describe("default tool policy", () => {
 		}
 	});
 
+	it("reads echo and printf arguments as text, not paths, but still checks their redirections", () => {
+		for (const command of ['echo "// checked"', "printf '%s\\n' /etc/passwd", "echo ~/.ssh/id_rsa"]) {
+			expect(decide(query("bash", { command })), command).toMatchObject({
+				decision: "allow",
+				rule: "workspace.read",
+			});
+		}
+		expect(decide(query("bash", { command: 'echo "// checked" >> src/a.ts' }))).toMatchObject({
+			decision: "allow",
+		});
+		expect(decide(query("bash", { command: "echo x > /etc/hosts" }))).toMatchObject({
+			decision: "confirm",
+			rule: "outside.workspace",
+		});
+	});
+
 	it("names what a checkpoint can undo only for a command line that does nothing else risky", () => {
 		const undoOf = (command: string) => {
 			const decision = decide(query("bash", { command }));

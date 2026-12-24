@@ -181,7 +181,6 @@ const SAFE_READ_COMMANDS = new Set([
 	"cut",
 	"diff",
 	"dirname",
-	"echo",
 	"false",
 	"file",
 	"grep",
@@ -199,6 +198,9 @@ const SAFE_READ_COMMANDS = new Set([
 	"uniq",
 	"wc",
 ]);
+
+/** Commands that only print their arguments: `echo "// note"` names no path, so no argument is checked as one. */
+const PRINT_COMMANDS = new Set(["echo", "printf"]);
 
 /** Commands whose non-option arguments are paths they may change. */
 const SAFE_WRITE_COMMANDS = new Set(["cp", "ln", "mkdir", "mv", "patch", "tee", "touch", "truncate"]);
@@ -496,6 +498,7 @@ function skipEnvOptions(words: readonly string[], start: number): number {
 /** Decide a command by program name; file arguments it reads or writes are checked against the workspace. */
 function decideProgram(name: string, args: readonly string[], cwd: string, reasonSuffix: string): RuleDecision {
 	const base = commandName(name);
+	if (PRINT_COMMANDS.has(base)) return allow("workspace.read", `the command only prints text${reasonSuffix}`);
 	const shown = summarize([name, ...args].join(" "));
 	const pathArgs = pathArguments(args);
 	const outside = pathArgs.find((arg) => outsideWorkspace(canonicalForPolicy(arg, cwd), cwd));

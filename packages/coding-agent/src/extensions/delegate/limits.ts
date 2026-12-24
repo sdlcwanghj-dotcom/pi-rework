@@ -8,7 +8,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { isPathWithin, resolvePath } from "../../utils/paths.ts";
 
-/** The tools a delegate gets. Nothing else: no writes, no edits, and no commands. */
+/** The reading tools a delegate gets; besides them only the session's read-only shell, where there is one. */
 export const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 /** Limits of the `task` tool. A call may lower them per task, never raise them. */
@@ -30,6 +30,8 @@ export interface TaskBudget {
 	maxTokens: number;
 	maxToolCalls: number;
 	timeoutMs: number;
+	/** Most US dollars the task's requests may cost, by the model's prices; absent is no cost limit. */
+	maxCost?: number;
 }
 
 /** The part of a schema-checked task that asks for budgets; absent or 0 means the default. */
@@ -37,6 +39,7 @@ export interface BudgetRequest {
 	tokens?: number;
 	toolCalls?: number;
 	timeSeconds?: number;
+	costUsd?: number;
 }
 
 /** What a scoped tool call may do with its arguments. */
@@ -90,9 +93,10 @@ export function taskReadPaths(input: Record<string, unknown>, cwd: string): stri
 
 /**
  * Effective budgets for `request`: a positive request value replaces the default; 0 or absent keeps
- * the default. Values cannot raise the defaults.
+ * the default. Values cannot raise the defaults. `costCap` is the lowest of the `delegate`
+ * settings' task cost and what the session's delegate cost limit has left; undefined is none.
  */
-export function resolveTaskBudget(request: BudgetRequest): TaskBudget {
+export function resolveTaskBudget(request: BudgetRequest, costCap?: number): TaskBudget {
 	const tokens = request.tokens && request.tokens > 0 ? Math.floor(request.tokens) : DELEGATE_LIMITS.maxTokens;
 	const toolCalls =
 		request.toolCalls && request.toolCalls > 0 ? Math.floor(request.toolCalls) : DELEGATE_LIMITS.maxToolCalls;
@@ -100,11 +104,19 @@ export function resolveTaskBudget(request: BudgetRequest): TaskBudget {
 		request.timeSeconds && request.timeSeconds > 0
 			? Math.round(request.timeSeconds * 1000)
 			: DELEGATE_LIMITS.timeoutMs;
+	const maxCost = lowestCost(request.costUsd && request.costUsd > 0 ? request.costUsd : undefined, costCap);
 	return {
 		maxTokens: Math.min(tokens, DELEGATE_LIMITS.maxTokens),
 		maxToolCalls: Math.min(toolCalls, DELEGATE_LIMITS.maxToolCalls),
 		timeoutMs: Math.min(timeoutMs, DELEGATE_LIMITS.timeoutMs),
+		...(maxCost === undefined ? {} : { maxCost }),
 	};
+}
+
+/** The lower of two optional cost limits; undefined is no limit. */
+export function lowestCost(a: number | undefined, b: number | undefined): number | undefined {
+	if (a === undefined) return b;
+	return b === undefined ? a : Math.min(a, b);
 }
 
 /**

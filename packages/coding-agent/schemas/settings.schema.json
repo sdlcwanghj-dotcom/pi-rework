@@ -744,6 +744,26 @@
       },
       "description": "Global setting only."
     },
+    "delegate": {
+      "type": "object",
+      "properties": {
+        "fastModel": {
+          "type": "string",
+          "description": "Model of `task` tasks with tier fast, as provider/id: a cheaper model for searches and surveys. Unset or unavailable runs them on the parent's model."
+        },
+        "maxCostPerTask": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Most US dollars one `task` task may cost, by the model's prices; a task may ask for less. Unset is no cost limit."
+        },
+        "maxCostPerSession": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Most US dollars all `task` tasks of one session may cost together; tasks started once it is used up are refused."
+        }
+      },
+      "description": "Models and cost limits of the task tool's delegates."
+    },
     "autoApproveUndoable": {
       "type": "boolean",
       "description": "Run deletes and git restores of workspace files without asking when the checkpoint taken first can restore everything they remove. Global setting only.",

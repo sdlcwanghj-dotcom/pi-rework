@@ -12,6 +12,7 @@ import { spawnProcessSync } from "../utils/child-process.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { ShellConfig } from "../utils/shell.ts";
 import { sandboxEnv } from "./sandbox-env.ts";
+import { type HomeTools, homeTools } from "./sandbox-home-tools.ts";
 import {
 	type SandboxHostApprover,
 	type SandboxProxy,
@@ -42,6 +43,16 @@ export interface ToolExecutionPermit {
 	 * once or through a saved rule, and for commands the user typed; other calls run without them.
 	 */
 	passCredentials?: boolean;
+	/**
+	 * Change nothing on the host and reach no network: for a delegate's shell, which has no person to
+	 * ask. On Linux the workspace gets a throwaway overlay, so tools that write caches still run and
+	 * every write vanishes when the command ends (read-only where overlays are unavailable); macOS
+	 * refuses all writes. The home folder is hidden except toolchain folders, the package cache is not
+	 * mounted, and the other fields do not apply.
+	 */
+	readOnly?: boolean;
+	/** No network at all, not even the allowlisted hosts, and no package cache: for a worktree agent's shell. */
+	offline?: boolean;
 }
 
 /** What startup should report about the sandbox. */
@@ -231,11 +242,21 @@ interface WrapRequest {
 	cacheDir: string | undefined;
 }
 
-/** A platform's argument builder and the proxy endpoint kind it can bind into its boundary. */
+/** What a read-only call needs: the shell, the workspace, and the folders under home it may still read. */
+interface ReadOnlyRequest {
+	shell: ShellConfig;
+	command: string;
+	cwd: string;
+	/** What the call may still use from the home folder, which stays hidden otherwise. */
+	tools: HomeTools;
+}
+
+/** A platform's argument builders and the proxy endpoint kind it can bind into its boundary. */
 interface PlatformSandbox {
 	mode: ToolSandbox["mode"];
 	proxyKind: SandboxProxyEndpoint["kind"] | undefined;
 	build(request: WrapRequest): { command: string; args: string[] };
+	buildReadOnly(request: ReadOnlyRequest): { command: string; args: string[] };
 }
 
 /** The port the Linux bridge listens on inside the sandbox's own network namespace. */
@@ -264,8 +285,24 @@ function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSa
 			};
 		},
 		async wrapShell(shell, command, cwd, env, permit) {
+			if (permit?.readOnly === true) {
+				const tools = homeTools(context.homeDir, env.PATH);
+				const wrapped = platform.buildReadOnly({ shell, command, cwd, tools });
+				return {
+					...wrapped,
+					env: sandboxEnv(env, {
+						command,
+						permit,
+						cacheDir: undefined,
+						proxyPort: undefined,
+						passEnv: context.passEnv(),
+						homeDir: context.homeDir,
+					}),
+				};
+			}
 			let route: NetworkRoute = { kind: "none" };
 			if (permit?.allowNetwork === true) route = { kind: "full" };
+			else if (permit?.offline === true) route = { kind: "none" };
 			else if (platform.proxyKind !== undefined && defaultNetwork() === "allowlist") {
 				proxy ??= startSandboxProxy(platform.proxyKind, context.allowedHosts, askHost);
 				try {
@@ -275,7 +312,8 @@ function toolSandbox(platform: PlatformSandbox, context: SandboxContext): ToolSa
 					proxy = undefined;
 				}
 			}
-			const cacheDir = context.cache();
+			// An offline call could only poison the shared cache for later installs, never fill it.
+			const cacheDir = permit?.offline === true ? undefined : context.cache();
 			const wrapped = platform.build({ shell, command, cwd, route, permit, cacheDir });
 			const proxyPort =
 				route.kind !== "proxy" ? undefined : route.endpoint.kind === "tcp" ? route.endpoint.port : BRIDGE_PORT;
@@ -301,6 +339,7 @@ function bwrapPlatform(
 	homeDir: string,
 	secrets: SecretPaths,
 ): PlatformSandbox {
+	let overlays: boolean | undefined;
 	return {
 		mode: "bwrap",
 		proxyKind: socat === undefined ? undefined : "unix",
@@ -344,7 +383,53 @@ function bwrapPlatform(
 			args.push("--", "/bin/sh", "-c", bridgeScript(socat), "pi-sandbox", ...shellArgs);
 			return { command: bwrap, args };
 		},
+		buildReadOnly({ shell, command, cwd, tools }) {
+			const workspace = canonicalDirectory(cwd);
+			const home = directoryExists(homeDir) ? canonicalDirectory(homeDir) : undefined;
+			const args = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"];
+			// The home folder becomes an empty, writable tmpfs: caches written there vanish with the command.
+			if (home !== undefined && home !== "/tmp") args.push("--tmpfs", home);
+			const hiddenRoots = ["/tmp", ...(home === undefined ? [] : [home])].filter(
+				(path) => workspace === path || workspace.startsWith(`${path}/`),
+			);
+			if (hiddenRoots.length > 0) {
+				for (const path of ancestorsBetween(workspace, longestPrefix(hiddenRoots))) args.push("--dir", path);
+			}
+			for (const path of tools.folders) args.push("--ro-bind", path, path);
+			for (const link of tools.links) args.push("--symlink", link.target, link.path);
+			// Bind sources are host paths, so the tmpfs mounts above do not hide the workspace from them.
+			overlays ??= probeOverlay(bwrap);
+			if (overlays) args.push("--overlay-src", workspace, "--tmp-overlay", workspace);
+			else args.push("--ro-bind", workspace, workspace);
+			// Last, so they also cover what a workspace in or above the home folder would show again.
+			const masked = MASKED_HOME_DIRS.map((directory) => join(homeDir, directory)).filter(directoryExists);
+			for (const path of masked) args.push("--tmpfs", path);
+			for (const path of hiddenSecrets(secrets, undefined)) {
+				const kind = pathKind(path);
+				if (kind === "directory") args.push("--tmpfs", path);
+				else if (kind === "file") args.push("--ro-bind", "/dev/null", path);
+			}
+			// A private PID namespace ends every process the command started when its shell exits.
+			args.push("--chdir", workspace, "--die-with-parent", "--unshare-net", "--unshare-pid");
+			args.push("--", ...shellInvocation(shell, command));
+			return { command: bwrap, args };
+		},
 	};
+}
+
+/**
+ * Whether this bwrap and kernel can mount a throwaway overlay (bwrap 0.10 or later, overlayfs in
+ * user namespaces). Asked once, at the first read-only call, so sessions without delegates never pay.
+ */
+function probeOverlay(bwrap: string): boolean {
+	const temporary = probeDirectory();
+	if (temporary === undefined) return false;
+	const result = spawnProcessSync(
+		bwrap,
+		["--ro-bind", "/", "/", "--dev", "/dev", "--overlay-src", temporary, "--tmp-overlay", temporary, "--", "true"],
+		{ encoding: "utf-8", timeout: 5000, stdio: ["ignore", "ignore", "ignore"] },
+	);
+	return result.error === undefined && result.status === 0;
 }
 
 /** `/proc/net/tcp` names a listening 127.0.0.1 socket by its address and port in hex, with state 0A. */
@@ -389,6 +474,27 @@ function sandboxExecPlatform(sandboxExec: string, homeDir: string, secrets: Secr
 				...(route.kind === "proxy" && route.endpoint.kind === "tcp"
 					? [`(allow network-outbound (remote ip "localhost:${route.endpoint.port}"))`]
 					: []),
+			].join(" ");
+			return { command: sandboxExec, args: ["-p", profile, ...shellInvocation(shell, command)] };
+		},
+		buildReadOnly({ shell, command, cwd, tools }) {
+			const readable = [canonicalDirectory(cwd), ...tools.folders];
+			const profile = [
+				"(version 1)",
+				"(allow default)",
+				// macOS has no throwaway overlay: writes are refused, temporary folders included.
+				"(deny file-write*)",
+				'(allow file-write* (literal "/dev/null"))',
+				// Metadata stays readable so tools can resolve the paths that lead to the workspace.
+				`(deny file-read-data (subpath ${quoteSandboxString(homeDir)}))`,
+				`(allow file-read-data ${readable.map((path) => `(subpath ${quoteSandboxString(path)})`).join(" ")})`,
+				...MASKED_HOME_DIRS.map(
+					(directory) => `(deny file-read* (subpath ${quoteSandboxString(join(homeDir, directory))}))`,
+				),
+				...hiddenSecrets(secrets, undefined).map(
+					(path) => `(deny file-read* (subpath ${quoteSandboxString(path)}))`,
+				),
+				"(deny network*)",
 			].join(" ");
 			return { command: sandboxExec, args: ["-p", profile, ...shellInvocation(shell, command)] };
 		},

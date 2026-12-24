@@ -28,6 +28,9 @@ export function sandboxEnv(env: NodeJS.ProcessEnv, request: SandboxEnvRequest): 
 		request.permit?.passCredentials === true ? { ...env } : withoutCredentials(env, new Set(request.passEnv));
 	if (request.cacheDir !== undefined) redirectCaches(result, env, request);
 	if (request.proxyPort !== undefined) pointAtProxy(result, request.proxyPort);
+	// git status refreshes the index when it can; in a read-only call, or in a worktree whose index
+	// lives in the read-only main repository, that write would only fail.
+	if (request.permit?.readOnly === true || request.permit?.offline === true) result.GIT_OPTIONAL_LOCKS = "0";
 	return result;
 }
 

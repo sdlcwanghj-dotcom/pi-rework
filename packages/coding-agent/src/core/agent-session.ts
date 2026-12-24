@@ -62,6 +62,7 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
+import { isPathWithin } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import {
@@ -120,6 +121,7 @@ import {
 	type MessageUpdateEvent,
 	type PreToolExecuteEvent,
 	type ReplacedSessionContext,
+	type RunWithParentOptions,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
 	type SessionBoundaryDraft,
@@ -132,6 +134,7 @@ import {
 	type ToolCallParent,
 	type ToolCallSource,
 	type ToolCapability,
+	type ToolCapabilityQuery,
 	type ToolDefinition,
 	type ToolExecutionEndEvent,
 	type ToolExecutionStartEvent,
@@ -147,6 +150,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { canonicalPathWithMissing } from "./git-checkpoint.ts";
 import {
 	appendGitCheckpointEntry,
 	createGitRewindExtension,
@@ -202,8 +206,8 @@ import {
 } from "./system-prompt.ts";
 import { createDefaultToolPolicy } from "./tool-policy.ts";
 import type { ToolExecutionPermit, ToolSandbox } from "./tool-sandbox.ts";
-import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
-import { createAllToolDefinitions } from "./tools/index.ts";
+import { type BashOperations, createBashTool, createLocalBashOperations } from "./tools/bash.ts";
+import { createAllToolDefinitions, type Tool } from "./tools/index.ts";
 import { resolveToCwd } from "./tools/path-utils.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
@@ -348,16 +352,43 @@ export type AgentSessionEvent =
 	  };
 
 /**
- * How a confirmation of a tool call was answered. `sandbox` and `checkpoint` mean no one was
- * asked: the shell sandbox bounds what approving the call would have granted, or the checkpoint
- * taken before the call can undo everything it removes.
+ * How a confirmation of a tool call was answered. `sandbox`, `checkpoint`, `read-only`, and
+ * `worktree` mean no one was asked: the shell sandbox bounds what approving the call would have
+ * granted, the checkpoint taken before the call can undo everything it removes, or a child agent
+ * made the call whose only consequence, a write, stays in its read-only shell or its worktree.
  */
 export type ToolDecisionApproval =
 	| { kind: "once" }
 	| { kind: "rule"; scope?: ToolApprovalScope }
 	| { kind: "sandbox" }
 	| { kind: "checkpoint" }
+	| { kind: "read-only" }
+	| { kind: "worktree" }
 	| { kind: "denied" };
+
+/**
+ * A child agent's call the session decides without a person: a call of the read-only shell, or
+ * any call of an agent bound to a git worktree, decided against that worktree instead of the workspace.
+ */
+type ChildCallBound = { kind: "read-only-shell" } | { kind: "worktree"; root: string };
+
+/**
+ * Rules whose only consequence is a change to files. A child agent's read-only shell runs a call
+ * that needs one without asking, since the change never reaches the host; so does a worktree
+ * agent, whose shell can change only its worktree.
+ */
+const CHILD_WRITE_RULES: ReadonlySet<string> = new Set([
+	"shell.unknown-intent",
+	"delete",
+	"git.destructive",
+	"privilege.mode",
+]);
+
+/** The permit of every read-only shell call; the session never records another for it. */
+const READ_ONLY_PERMIT: ToolExecutionPermit = { readOnly: true };
+
+/** The permit of every worktree shell call: its worktree is the writable workspace, and there is no network. */
+const WORKTREE_PERMIT: ToolExecutionPermit = { offline: true };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -670,6 +701,12 @@ export class AgentSession {
 	private readonly _callToolNames = new Map<string, string>();
 	/** Generated ids of child agents that `runWithParent` started without a name. */
 	private _agentCounter = 0;
+	/** The read-only shells this session handed to child agents, told apart from any other `bash` by identity. */
+	private readonly _readOnlyShells = new WeakSet<AgentTool>();
+	/** The worktree shells this session handed to child agents, with the worktree each one writes. */
+	private readonly _worktreeShells = new WeakMap<AgentTool, string>();
+	/** Running child calls the session decides without a person, from their decision until their result. */
+	private readonly _childCallBounds = new Map<string, ChildCallBound>();
 	/** Bumped after each confirm, so a finishing earlier confirm does not resume parallel execution under a later one. */
 	private _confirmGeneration = 0;
 	private _extensionUIContext?: ExtensionUIContext;
@@ -1041,8 +1078,10 @@ export class AgentSession {
 		callerToolName: string,
 		run: () => Promise<T>,
 		name?: string,
+		options?: RunWithParentOptions,
 	): Promise<T> {
 		const agentId = name ?? `agent-${++this._agentCounter}`;
+		const worktree = options?.worktree === undefined ? undefined : canonicalPathWithMissing(options.worktree);
 		this._nestedToolCalls ??= this._createNestedToolCallRunner();
 		const finishes = new Map<string, (isError: boolean, errorText: string, usage: Usage | undefined) => void>();
 		const previousBefore = agent.beforeToolCall;
@@ -1050,7 +1089,23 @@ export class AgentSession {
 		const before = async (context: BeforeToolCallContext, signal?: AbortSignal) => {
 			const own = await previousBefore?.(context, signal);
 			if (own?.block) return own;
+			const tool = context.context.tools?.find((candidate) => candidate.name === context.toolCall.name);
+			// Only the session's own worktree shell runs confined to this worktree.
+			if (worktree !== undefined && isShellToolName(context.toolCall.name)) {
+				if (tool === undefined || this._worktreeShells.get(tool) !== worktree) {
+					return { block: true, reason: "Refused: a worktree agent may run only the worktree shell Pi gave it." };
+				}
+			}
+			const bound: ChildCallBound | undefined =
+				worktree !== undefined
+					? { kind: "worktree", root: worktree }
+					: tool !== undefined && this._readOnlyShells.has(tool)
+						? { kind: "read-only-shell" }
+						: undefined;
+			if (bound !== undefined) this._childCallBounds.set(context.toolCall.id, bound);
 			const decision = await this._beforeToolCall(context, parentToolCallId, callerToolName, agentId);
+			// A blocked call never reaches the after hook.
+			if (decision) this._childCallBounds.delete(context.toolCall.id);
 			if (!decision && this._nestedToolCalls) {
 				finishes.set(
 					context.toolCall.id,
@@ -1153,10 +1208,10 @@ export class AgentSession {
 	}
 
 	/** The absolute path of a write tool's call, or undefined for a tool that writes none. */
-	private _writePath(toolName: string, input: Record<string, unknown>): string | undefined {
+	private _writePath(toolName: string, input: Record<string, unknown>, base = this._cwd): string | undefined {
 		if (toolName !== "write" && toolName !== "edit") return undefined;
 		const path = input.path;
-		return typeof path === "string" ? resolveToCwd(path, this._cwd) : undefined;
+		return typeof path === "string" ? resolveToCwd(path, base) : undefined;
 	}
 
 	/** Whether an allowed shell call can change files. A read-only policy rule means no snapshot is needed. */
@@ -1166,20 +1221,20 @@ export class AgentSession {
 	}
 
 	/** The absolute paths a file tool's call names, for the policy's workspace check. */
-	private _readPaths(toolName: string, input: Record<string, unknown>): string[] {
+	private _readPaths(toolName: string, input: Record<string, unknown>, base = this._cwd): string[] {
 		if (toolName === "read") {
 			const path = input.path ?? input.file_path ?? input.filePath;
-			return typeof path === "string" ? [resolveToCwd(path, this._cwd)] : [];
+			return typeof path === "string" ? [resolveToCwd(path, base)] : [];
 		}
 		if (toolName === "grep" || toolName === "find" || toolName === "ls") {
 			const path = input.path;
-			return typeof path === "string" ? [resolveToCwd(path, this._cwd)] : [this._cwd];
+			return typeof path === "string" ? [resolveToCwd(path, base)] : [base];
 		}
 		if (toolName === "bash" || toolName === "powershell") {
 			const cwd = input.cwd;
-			return typeof cwd === "string" ? [resolveToCwd(cwd, this._cwd)] : [this._cwd];
+			return typeof cwd === "string" ? [resolveToCwd(cwd, base)] : [base];
 		}
-		return [...(this._toolDefinitions.get(toolName)?.definition.readPaths?.(input, this._cwd) ?? [])];
+		return [...(this._toolDefinitions.get(toolName)?.definition.readPaths?.(input, base) ?? [])];
 	}
 
 	/** The tool as a hook sees it: its name and registered introspection, with no author hints as policy inputs. */
@@ -1227,8 +1282,11 @@ export class AgentSession {
 		const callId = this._callAgentId(toolCallId) ?? agentId;
 		const tool = this._hookTool(toolName, this._getToolExposure(toolName));
 		const capabilities = this._toolCapabilities(toolName);
-		const path = this._writePath(toolName, input);
-		const paths = path ? [path, ...this._readPaths(toolName, input)] : this._readPaths(toolName, input);
+		const bound = this._childCallBounds.get(toolCallId);
+		// A worktree agent's paths resolve in its worktree, as its tools resolve them.
+		const base = bound?.kind === "worktree" ? bound.root : this._cwd;
+		const path = this._writePath(toolName, input, base);
+		const paths = path ? [path, ...this._readPaths(toolName, input, base)] : this._readPaths(toolName, input, base);
 		const scope = {
 			toolName,
 			toolCallId,
@@ -1260,15 +1318,11 @@ export class AgentSession {
 			}
 		}
 
-		const policy = this._resolveToolPolicy();
-		let decision: ToolPolicyDecision = await policy.query({
-			toolName,
-			source,
-			toolCallId,
-			input,
-			capabilities,
-			paths,
-		});
+		const query: ToolCapabilityQuery = { toolName, source, toolCallId, input, capabilities, paths };
+		let decision: ToolPolicyDecision =
+			bound?.kind === "worktree"
+				? await this._decideWorktreeCall(bound.root, query)
+				: await this._resolveToolPolicy().query(query);
 
 		if (runner.hasHandlers("tool_call")) {
 			let hookDecision: ToolCallEventResult | undefined;
@@ -1290,7 +1344,11 @@ export class AgentSession {
 		}
 
 		let approval: ToolDecisionApproval | undefined;
-		if (decision.decision === "confirm") {
+		if (decision.decision === "confirm" && bound !== undefined) {
+			const answer = childCallDecision(decision, bound);
+			decision = answer.decision;
+			approval = answer.approval;
+		} else if (decision.decision === "confirm") {
 			const policyDecision = decision;
 			const savedScope = this._matchingApprovalRule(toolName, policyDecision.rule, policyDecision.target);
 			if (savedScope !== undefined) {
@@ -1326,7 +1384,8 @@ export class AgentSession {
 			}
 		}
 
-		if (decision.decision === "allow" && path && runner.hasHandlers("pre_tool_write")) {
+		// A child call the session bounds changes nothing in the workspace, so it needs no checkpoint.
+		if (decision.decision === "allow" && bound === undefined && path && runner.hasHandlers("pre_tool_write")) {
 			try {
 				await runner.emitPreToolWrite(
 					{
@@ -1354,6 +1413,7 @@ export class AgentSession {
 		}
 		if (
 			decision.decision === "allow" &&
+			bound === undefined &&
 			this._shellCallMayWrite(toolName, decision) &&
 			runner.hasHandlers("pre_tool_may_write")
 		) {
@@ -1376,7 +1436,8 @@ export class AgentSession {
 				};
 			}
 		}
-		this._recordExecutionPermit(toolCallId, toolName, decision, approval);
+		// A bounded child shell carries its own permit; nothing the decision says may widen it.
+		if (bound === undefined) this._recordExecutionPermit(toolCallId, toolName, decision, approval);
 		this._recordToolDecision(toolCallId, toolName, scope, decision, approval, input);
 		return decision;
 	}
@@ -1514,6 +1575,64 @@ export class AgentSession {
 		}
 		if (!this._isBuiltInShell(toolName) || !this.settingsManager.getAutoApproveUndoable()) return false;
 		return this._gitRewind.undoCovers(decision.undo);
+	}
+
+	/**
+	 * A `bash` for a child agent that runs every call with the read-only permit, in the sandbox the
+	 * session has now. It keeps that sandbox: a call never runs unconfined. Undefined without one.
+	 */
+	private _createReadOnlyShell(): AgentTool | undefined {
+		const sandbox = this._toolSandbox;
+		if (sandbox === undefined) return undefined;
+		const shell: Tool = createBashTool(this._cwd, {
+			commandPrefix: this.settingsManager.getShellCommandPrefix(),
+			shellPath: this.settingsManager.getShellPath(),
+			exposeSessionEnvironment: false,
+			sandbox: { current: () => sandbox },
+			permit: () => READ_ONLY_PERMIT,
+		});
+		this._readOnlyShells.add(shell);
+		return shell;
+	}
+
+	/**
+	 * A `bash` for a child agent bound to the worktree `root`: every call runs in the sandbox with
+	 * `root` as its writable workspace and no network. Undefined without a sandbox.
+	 */
+	private _createWorktreeShell(root: string): AgentTool | undefined {
+		const sandbox = this._toolSandbox;
+		if (sandbox === undefined) return undefined;
+		const shell: Tool = createBashTool(root, {
+			commandPrefix: this.settingsManager.getShellCommandPrefix(),
+			shellPath: this.settingsManager.getShellPath(),
+			exposeSessionEnvironment: false,
+			sandbox: { current: () => sandbox },
+			permit: () => WORKTREE_PERMIT,
+		});
+		this._worktreeShells.set(shell, canonicalPathWithMissing(root));
+		return shell;
+	}
+
+	/**
+	 * Decide a worktree agent's call: the default policy with the worktree as its workspace, so its
+	 * paths must stay in the worktree. A deny of the session's own policy still applies, and a path
+	 * whose real location leaves the worktree, through a link, is refused.
+	 */
+	private async _decideWorktreeCall(root: string, query: ToolCapabilityQuery): Promise<ToolPolicyDecision> {
+		if (this._toolPolicy !== undefined) {
+			const own = await this._resolveToolPolicy().query(query);
+			if (own.decision === "deny") return own;
+		}
+		const escaping = query.paths.find((path) => !isPathWithin(root, canonicalPathWithMissing(path)));
+		if (escaping !== undefined) {
+			return {
+				decision: "deny",
+				reason: `Refused: \`${escaping}\` is outside the task's worktree.`,
+				rule: "outside.workspace",
+			};
+		}
+		const policy = createDefaultToolPolicy({ cwd: root, projectTrusted: this.settingsManager.isProjectTrusted() });
+		return policy.query(query);
 	}
 
 	/** Whether `toolName` is Pi's own bash or powershell tool, not one an extension or SDK put in its place. */
@@ -1681,8 +1800,11 @@ export class AgentSession {
 			this._callSources.delete(toolCall.id);
 			this._callToolNames.delete(toolCall.id);
 		}
-		const shellPaths = await this._gitRewind.recordShellResult(this._createGitRewindHost(), toolCall.id);
-		this._recordToolFileEffects(toolCall.id, toolCall.name, args, parentToolCallId, agentId, shellPaths);
+		// A bounded child call changed no workspace file: a guess at its effects would only mark facts stale.
+		if (!this._childCallBounds.delete(toolCall.id)) {
+			const shellPaths = await this._gitRewind.recordShellResult(this._createGitRewindHost(), toolCall.id);
+			this._recordToolFileEffects(toolCall.id, toolCall.name, args, parentToolCallId, agentId, shellPaths);
+		}
 		const runner = this._extensionRunner;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
@@ -4737,8 +4859,10 @@ export class AgentSession {
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				getCallableTools: () => this._getCallableTools(),
-				runWithToolParent: (callerId, callerToolName, agent, run, agentId) =>
-					this._runWithParent(agent, callerId, callerToolName, run, agentId),
+				runWithToolParent: (callerId, callerToolName, agent, run, agentId, options) =>
+					this._runWithParent(agent, callerId, callerToolName, run, agentId, options),
+				createReadOnlyShell: () => this._createReadOnlyShell(),
+				createWorktreeShell: (root) => this._createWorktreeShell(root),
 			},
 			{
 				registerProvider: (name, config) => {
@@ -5715,4 +5839,44 @@ export class AgentSession {
 	get extensionRunner(): ExtensionRunner {
 		return this._extensionRunner;
 	}
+}
+
+/** Whether `name` is one of Pi's shell tools. */
+function isShellToolName(name: string): boolean {
+	return name === "bash" || name === "powershell";
+}
+
+/**
+ * Answer a confirmation for a child call the session bounds, which has no person to ask. A rule
+ * whose consequence is only a write runs: the read-only shell keeps no change, and a worktree
+ * agent changes only its worktree. Any other rule, or a confirmation a hook asked for without
+ * one, is refused: approving it would grant nothing the child can use, such as the network,
+ * credentials, or paths outside its workspace.
+ */
+function childCallDecision(
+	decision: Extract<ToolPolicyDecision, { decision: "confirm" }>,
+	bound: ChildCallBound,
+): { decision: ToolPolicyDecision; approval: ToolDecisionApproval | undefined } {
+	const rule = decision.rule;
+	if (rule !== undefined && CHILD_WRITE_RULES.has(rule)) {
+		const where = bound.kind === "worktree" ? "the task's worktree" : "the read-only shell, which keeps no change";
+		return {
+			decision: {
+				decision: "allow",
+				reason: `${decision.reason} (run in ${where})`,
+				rule,
+				...(decision.target ? { target: decision.target } : {}),
+			},
+			approval: bound.kind === "worktree" ? { kind: "worktree" } : { kind: "read-only" },
+		};
+	}
+	const what = bound.kind === "worktree" ? "a worktree task" : "the read-only shell";
+	return {
+		decision: {
+			decision: "deny",
+			reason: `${decision.reason} (refused: ${what} has no network, credentials, or paths outside its workspace, and no person to ask)`,
+			...(rule ? { rule } : {}),
+		},
+		approval: undefined,
+	};
 }

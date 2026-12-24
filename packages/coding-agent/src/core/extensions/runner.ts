@@ -79,6 +79,7 @@ import type {
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	RunWithParentOptions,
 	SessionBeforeCompactResult,
 	SessionBeforeForkResult,
 	SessionBeforeSwitchResult,
@@ -393,6 +394,8 @@ export class ExtensionRunner {
 	private executeToolFn: ExtensionContextActions["executeTool"];
 	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
 	private runWithToolParentFn: NonNullable<ExtensionContextActions["runWithToolParent"]> | undefined;
+	private createReadOnlyShellFn: ExtensionContextActions["createReadOnlyShell"];
+	private createWorktreeShellFn: ExtensionContextActions["createWorktreeShell"];
 	/** Registered MCP servers already reported as unhandled. */
 	private readonly reportedMcpServers = new Set<string>();
 	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -473,6 +476,8 @@ export class ExtensionRunner {
 		this.executeToolFn = contextActions.executeTool;
 		this.getCallableToolsFn = contextActions.getCallableTools ?? (() => []);
 		this.runWithToolParentFn = contextActions.runWithToolParent;
+		this.createReadOnlyShellFn = contextActions.createReadOnlyShell;
+		this.createWorktreeShellFn = contextActions.createWorktreeShell;
 
 		// Servers registered from now on reach the extension that connects them right away. Servers
 		// registered during loading are read on session_start.
@@ -1005,10 +1010,33 @@ export class ExtensionRunner {
 				},
 			},
 			runWithParent: {
-				value: async <T>(agent: Agent, run: () => Promise<T>, name?: string) => {
+				value: async <T>(agent: Agent, run: () => Promise<T>, name?: string, options?: RunWithParentOptions) => {
 					runner.assertActive();
-					if (!runner.runWithToolParentFn) return run();
-					return runner.runWithToolParentFn(toolCallId, toolName, agent, run, name ?? `agent-${++agentSeq}`);
+					// A worktree child needs the session to decide its calls; running it unwrapped would let it write anywhere.
+					if (!runner.runWithToolParentFn) {
+						if (options?.worktree !== undefined) throw new Error("Worktree agents need a session to run in.");
+						return run();
+					}
+					return runner.runWithToolParentFn(
+						toolCallId,
+						toolName,
+						agent,
+						run,
+						name ?? `agent-${++agentSeq}`,
+						options,
+					);
+				},
+			},
+			readOnlyShell: {
+				value: () => {
+					runner.assertActive();
+					return runner.createReadOnlyShellFn?.();
+				},
+			},
+			worktreeShell: {
+				value: (worktree: string) => {
+					runner.assertActive();
+					return runner.createWorktreeShellFn?.(worktree);
 				},
 			},
 			tools: {

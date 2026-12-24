@@ -42,12 +42,22 @@ A delete of workspace files (`rm`, `rmdir`, `unlink`, `shred`) and a reset of wo
 
 The allowlist narrows what an auto-approved command can reach but is not a guarantee against exfiltration: a package registry accepts uploads with an attacker's own token, and a secret in a file Pi does not list or a variable whose name the filter misses can still be read. Pi's package cache is shared by all projects, so a sandboxed command can change cached packages that another project installs later.
 
+### Delegate shells and worktrees
+
+The `task` tool's delegates have no person to ask, so the session decides their shell calls itself; they run only where the OS sandbox exists ([Subagents](subagents.md#permissions)).
+
+- A read-only task's shell changes nothing on the host. On Linux the workspace gets a throwaway overlay (bubblewrap's `--tmp-overlay`), so tests and tools that write caches run and every write vanishes when the command ends; where overlays are unavailable the workspace is mounted read-only, and macOS refuses all writes. The home folder is an empty tmpfs except the `PATH` folders under it, the folders their programs are installed in (with the links leading there), and toolchain homes (`.rustup`, `.cargo`, `go`, `.nvm`, `.bun`, `.deno`, `.volta`, `.pyenv`); credential folders and files stay hidden. There is no network, no package cache, and no credential variable.
+- A worktree task works in a detached git worktree made from a checkpoint of the workspace. Its file tools may use only paths whose real location is inside that worktree; its shell runs in the sandbox with the worktree as its only writable folder, no network, and no package cache. The parent's `node_modules` and `.venv` are linked in read-only. Its changes come back as a patch; nothing reaches the workspace until the parent or a person applies it.
+- In both, a confirmation whose only consequence is a write (`shell.unknown-intent`, `delete`, `git.destructive`, `privilege.mode`) runs without asking, recorded with approval `read-only` or `worktree`. Any other confirmation (network, credentials, paths outside, global installs) is refused at once, also in an interactive session: approving it would grant nothing the delegate's shell can use. Such calls take no checkpoint and record no file effects.
+
 ## Known limitations
 
 - Windows and platforms without a usable OS sandbox are policy-only. A startup warning says so, there is no process or filesystem boundary, and no call is approved by the sandbox.
 - The sandbox proxy connects directly to allowed hosts; it does not chain through `httpProxy` or a corporate proxy. Installs whose scripts download from other hosts (GitHub releases, CDNs) fail until the host is listed or the call is approved with network access through a saved rule.
 - A global install whose package manager Pi cannot ask for its folders (or one Pi does not recognize, such as `gem install`) fails inside the sandbox even when approved.
 - Extensions execute inside the Pi process and are not constrained by the shell sandbox.
+- A read-only delegate's shell can read the whole workspace and every host path outside the home folder; its task scope limits only the `read`, `grep`, `find`, and `ls` tools. Without a network, what it reads reaches only the parent's context.
+- A worktree task sees only files a checkpoint captures (tracked files and untracked files git does not ignore), plus the linked dependency folders; other ignored files, such as build output or `.env`, are missing there.
 - `!` commands the user runs directly in interactive mode do not pass through this policy approval. They run in the sandbox with the user's credentials.
 
 The policy constrains calls issued by the model and agents it starts. When an OS sandbox is active it covers the built-in local shell tools, not extension tools or the Pi process itself.

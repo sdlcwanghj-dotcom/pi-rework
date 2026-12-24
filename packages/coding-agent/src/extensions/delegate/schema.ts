@@ -5,6 +5,7 @@
 
 import { type Static, Type } from "typebox";
 import { DELEGATE_LIMITS, resolveScopeRoot } from "./limits.ts";
+import { TASK_TIERS, type TaskTier } from "./models.ts";
 
 const TaskSchema = Type.Object({
 	goal: Type.String({
@@ -44,6 +45,27 @@ const TaskSchema = Type.Object({
 			description: `Wall-clock budget in seconds. At most ${DELEGATE_LIMITS.timeoutMs / 1000}; omitted uses the default.`,
 		}),
 	),
+	costUsd: Type.Optional(
+		Type.Number({
+			exclusiveMinimum: 0,
+			description: "Cost budget in US dollars. Never above the user's delegate cost settings; omitted uses them.",
+		}),
+	),
+	mode: Type.Optional(
+		Type.Union([Type.Literal("read-only"), Type.Literal("worktree")], {
+			description:
+				"`read-only` (default) investigates without changing anything. `worktree` works in a private git worktree of the workspace as it is now, with write, edit, and an offline shell, and returns its changes as a patch for you to review and apply; nothing reaches the workspace until you apply it.",
+		}),
+	),
+	tier: Type.Optional(
+		Type.Union(
+			TASK_TIERS.map((tier) => Type.Literal(tier)),
+			{
+				description:
+					"Model tier: `fast` for searches, surveys, and log reading that a cheaper model handles; `default` (the parent's model) for judgement. Omitted is `default`.",
+			},
+		),
+	),
 });
 
 /** Arguments of one `task` tool call. */
@@ -67,7 +89,13 @@ export interface DelegateTask {
 	tokens?: number;
 	toolCalls?: number;
 	timeSeconds?: number;
+	costUsd?: number;
+	tier: TaskTier;
+	mode: TaskMode;
 }
+
+/** Whether a task only reads, or writes in a worktree of its own. */
+export type TaskMode = "read-only" | "worktree";
 
 /**
  * Validate a call's schema-checked tasks beyond what TypeBox enforces: non-blank fields, valid
@@ -96,6 +124,9 @@ export function prepareTasks(args: TaskArgs, cwd: string): DelegateTask[] {
 			...(task.tokens === undefined ? {} : { tokens: task.tokens }),
 			...(task.toolCalls === undefined ? {} : { toolCalls: task.toolCalls }),
 			...(task.timeSeconds === undefined ? {} : { timeSeconds: task.timeSeconds }),
+			...(task.costUsd === undefined ? {} : { costUsd: task.costUsd }),
+			tier: task.tier ?? "default",
+			mode: task.mode ?? "read-only",
 		};
 	});
 }

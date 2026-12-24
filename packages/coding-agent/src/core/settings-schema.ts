@@ -257,6 +257,32 @@ const SandboxSettingsSchema = Type.Object(
 	{ description: "Global setting only." },
 );
 
+const DelegateSettingsSchema = Type.Object(
+	{
+		fastModel: Type.Optional(
+			Type.String({
+				description:
+					"Model of `task` tasks with tier fast, as provider/id: a cheaper model for searches and surveys. Unset or unavailable runs them on the parent's model.",
+			}),
+		),
+		maxCostPerTask: Type.Optional(
+			Type.Number({
+				exclusiveMinimum: 0,
+				description:
+					"Most US dollars one `task` task may cost, by the model's prices; a task may ask for less. Unset is no cost limit.",
+			}),
+		),
+		maxCostPerSession: Type.Optional(
+			Type.Number({
+				exclusiveMinimum: 0,
+				description:
+					"Most US dollars all `task` tasks of one session may cost together; tasks started once it is used up are refused.",
+			}),
+		),
+	},
+	{ description: "Models and cost limits of the task tool's delegates." },
+);
+
 const ApprovalTargetSchema = Type.Object({
 	path: Type.Optional(Type.String({ description: "Absolute path prefix; covers that path and its descendants." })),
 	command: Type.Optional(Type.String({ description: "First word of the command, such as rm or git." })),
@@ -463,6 +489,7 @@ export const SettingsSchema = Type.Object(
 		notices: Type.Optional(NoticeSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		sandbox: Type.Optional(SandboxSettingsSchema),
+		delegate: Type.Optional(DelegateSettingsSchema),
 		autoApproveUndoable: Type.Optional(
 			Type.Boolean({
 				description:
