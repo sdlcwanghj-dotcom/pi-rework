@@ -92,6 +92,7 @@ import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
 	type CompactionPreparation,
 	type CompactionResult,
+	type CompactionSettings,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
@@ -99,8 +100,11 @@ import {
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	planToolResultClearing,
 	prepareCompaction,
 	shouldCompact,
+	TOOL_RESULTS_CLEARED_ENTRY_TYPE,
+	type ToolResultsClearedData,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
@@ -161,15 +165,18 @@ import {
 import { globalInstallPaths } from "./global-install-paths.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { resolveToolFileEffects } from "./memory/file-effects.ts";
-import { readProjectMemory, renderProjectMemory } from "./memory/project-memory.ts";
+import { type ProjectMemoryFileCache, readProjectMemory, renderProjectMemory } from "./memory/project-memory.ts";
 import {
 	applyToolFileEffects,
 	FILE_EFFECTS_ENTRY_TYPE,
+	type FingerprintCache,
 	type RecordedFileEffects,
 	readTaskMemory,
 	refreshTaskMemoryStaleness,
 	renderTaskFacts,
 	renderTaskState,
+	TASK_MEMORY_TOOL_NAME,
+	taskMemoryWrittenSinceCompaction,
 	writeTaskMemory,
 } from "./memory/task-memory.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
@@ -542,6 +549,9 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+/** Share of the compaction threshold at which the `memory_checkpoint` reminder appears. */
+const MEMORY_CHECKPOINT_THRESHOLD_SHARE = 0.85;
+
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
 	for (const message of messages) {
@@ -732,6 +742,10 @@ export class AgentSession {
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
 	private _toolPromptSnippets: Map<string, string> = new Map();
 	private _toolPromptGuidelines: Map<string, string[]> = new Map();
+	/** Fact source hashes, reused while a source file's stat is unchanged. */
+	private _fingerprintCache: FingerprintCache = new Map();
+	/** Project memory file contents, reused while the file's stat is unchanged. */
+	private _projectMemoryCache: ProjectMemoryFileCache = new Map();
 
 	private _baseSystemPromptOptions!: NormalizedBuildSystemPromptOptions;
 	/** Prompt options after before_agent_start mutations for the active run. */
@@ -1846,7 +1860,7 @@ export class AgentSession {
 
 	/**
 	 * Record what one call read or modified as a custom entry, and invalidate task facts whose
-	 * sources it touched. Unknown effects are recorded too; they mark every verified fact stale.
+	 * sources it touched. Unknown effects are recorded too; they recheck every verified fact's sources.
 	 */
 	private _recordToolFileEffects(
 		toolCallId: string,
@@ -1877,7 +1891,7 @@ export class AgentSession {
 			...(observed ? { observed } : {}),
 		});
 		const current = readTaskMemory(this.sessionManager.getBranch());
-		const applied = applyToolFileEffects(current, effects, toolName, this._cwd);
+		const applied = applyToolFileEffects(current, effects, toolName, this._cwd, this._fingerprintCache);
 		if (applied.changed) writeTaskMemory(this.sessionManager, applied.snapshot);
 		const recorded: RecordedFileEffects = {
 			toolCallId,
@@ -2983,6 +2997,9 @@ export class AgentSession {
 		options.taskFacts = memory.taskFacts;
 		options.projectMemory = memory.projectMemory;
 		options.selectedTools = this._applyToolLoadout(options.selectedTools).map((tool) => tool.name);
+		options.memoryCheckpoint = options.selectedTools.includes(TASK_MEMORY_TOOL_NAME)
+			? this._memoryCheckpoint(messages)
+			: undefined;
 		// The tool list and rules must match the declarations the request carries.
 		options.hiddenTools = [...this._hiddenDeclarations];
 		// The model may have changed since the options were built (setModel, cycleModel, extensions).
@@ -3004,14 +3021,31 @@ export class AgentSession {
 		projectMemory: string;
 	} {
 		const current = readTaskMemory(this.sessionManager.getBranch());
-		const refreshed = refreshTaskMemoryStaleness(current, this._cwd);
+		const refreshed = refreshTaskMemoryStaleness(current, this._cwd, this._fingerprintCache);
 		if (persist && refreshed.changed) writeTaskMemory(this.sessionManager, refreshed.snapshot);
-		const project = readProjectMemory(this._cwd, this.settingsManager.isProjectTrusted());
+		const project = readProjectMemory(this._cwd, this.settingsManager.isProjectTrusted(), this._projectMemoryCache);
 		return {
 			taskState: renderTaskState(refreshed.snapshot),
 			taskFacts: renderTaskFacts(refreshed.snapshot),
 			projectMemory: renderProjectMemory(project.memory) || "(none)",
 		};
+	}
+
+	/**
+	 * The `memory_checkpoint` reminder, when the context of `messages` is near the compaction
+	 * threshold and no `task_memory` call succeeded since the last compaction. The summary may lose
+	 * constraints and facts; the reminder asks the model to store them first. It disappears once the
+	 * model writes task memory or compaction runs.
+	 */
+	private _memoryCheckpoint(messages: AgentMessage[]): string | undefined {
+		const model = this.model;
+		if (!model || isVirtualModel(model) || model.contextWindow <= 0) return undefined;
+		const settings = this.settingsManager.getCompactionSettings(model);
+		if (!settings.enabled) return undefined;
+		const threshold = model.contextWindow - settings.reserveTokens;
+		if (estimateContextTokens(messages).tokens < threshold * MEMORY_CHECKPOINT_THRESHOLD_SHARE) return undefined;
+		if (taskMemoryWrittenSinceCompaction(this.sessionManager.getBranch())) return undefined;
+		return `The context is close to the compaction threshold and task_memory has not been updated since the last compaction. Compaction replaces older messages with a summary that may drop constraints and verified facts. Before continuing, record the goal, every constraint still in force (with the user's latest corrections), acceptance checks, progress, and verified facts with their sources through ${TASK_MEMORY_TOOL_NAME}.`;
 	}
 
 	/**
@@ -3222,7 +3256,12 @@ export class AgentSession {
 				timestamp: Date.now(),
 			});
 		}
-		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
+		// The messages this prompt adds count toward the context the memory checkpoint measures; they
+		// hold no system message, so the prompt diff still starts from the transcript's latest one.
+		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions, [
+			...this.agent.state.messages,
+			...messages,
+		]);
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
 		return messages;
@@ -4462,6 +4501,35 @@ export class AgentSession {
 	}
 
 	/**
+	 * Replace large old tool output with stubs instead of compacting, when that alone brings the
+	 * context under the threshold with room for one more kept window. Without that room the next
+	 * turn would compact anyway, and the summary would then miss the cleared output, so nothing is
+	 * cleared. Returns whether it cleared.
+	 */
+	private _clearOldToolResults(model: Model<any>, settings: CompactionSettings): boolean {
+		if (model.contextWindow <= 0) return false;
+		const projection = this.sessionManager.buildSessionProjection();
+		const plan = planToolResultClearing(projection, settings.keepRecentTokens);
+		if (plan.edits.length === 0) return false;
+		// Both sides use the character estimate, the one the next threshold check uses after an edit.
+		const tokensBefore = estimateMessagesTokens(projection.messages);
+		const target = model.contextWindow - settings.reserveTokens - settings.keepRecentTokens;
+		if (tokensBefore - plan.tokensFreed > target) return false;
+		const appended: string[] = [];
+		for (const edit of plan.edits) {
+			appended.push(this.sessionManager.appendContextEdit(edit.targetId, { content: edit.replacement }));
+		}
+		const data: ToolResultsClearedData = { count: plan.edits.length, tokensFreed: plan.tokensFreed, tokensBefore };
+		appended.push(this.sessionManager.appendCustomEntry(TOOL_RESULTS_CLEARED_ENTRY_TYPE, data));
+		for (const id of appended) {
+			const entry = this.sessionManager.getEntry(id);
+			if (entry) this._emit({ type: "entry_appended", entry });
+		}
+		this._refreshFinalizedContext();
+		return true;
+	}
+
+	/**
 	 * Execute threshold or overflow compaction. Manual compaction uses
 	 * `AgentSession.compact()` instead. Both paths call the lower-level `compact()`
 	 * function imported from `./compaction/index.ts` after preparation and extension
@@ -4483,6 +4551,9 @@ export class AgentSession {
 		try {
 			if (!model) {
 				return false;
+			}
+			if (reason === "threshold" && this._clearOldToolResults(model, settings)) {
+				return this.agent.hasQueuedMessages();
 			}
 
 			const pathEntries = this.sessionManager.getBranch();

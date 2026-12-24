@@ -2143,6 +2143,18 @@ export class InteractiveMode {
 				this.loadedResourcesContainer.addChild(new Spacer(1));
 				this.loadedResourcesContainer.addChild(new ThemedText(renderCompaction, 0, 0));
 			}
+			const latestClearing = compactionReport.clearings.at(-1);
+			if (latestClearing) {
+				const passes = compactionReport.clearings.length;
+				const renderClearing = (): string =>
+					[
+						theme.bold("Cleared tool output"),
+						`${theme.fg("dim", "Latest:")} ${latestClearing.count} result(s), ~${formatTokens(latestClearing.tokensFreed)} of ${formatTokens(latestClearing.tokensBefore)} tokens freed, ${new Date(latestClearing.timestamp).toLocaleString()}`,
+						...(passes > 1 ? [`${theme.fg("dim", "History:")} ${passes} clearing passes on this branch`] : []),
+					].join("\n");
+				this.loadedResourcesContainer.addChild(new Spacer(1));
+				this.loadedResourcesContainer.addChild(new ThemedText(renderClearing, 0, 0));
+			}
 
 			const skills = skillsResult.skills;
 			if (skills.length > 0) {

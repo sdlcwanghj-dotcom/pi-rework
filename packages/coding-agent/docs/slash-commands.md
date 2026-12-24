@@ -47,6 +47,7 @@ Review a session before exporting or sharing it. Sessions can contain prompts, t
 |---|---|
 | `/trust` | Save a project trust decision for future Pi processes |
 | `/mcp` | Manage MCP servers: sign in, reconnect, enable or disable, and change exposure |
+| `/remember [text]` | Add a note to `.pi/memory.md`, or without text review the notes the model proposed |
 | `/reload` | Reload keybindings, extensions, skills, templates, themes, and context files |
 | `/hotkeys` | Show active keyboard shortcuts |
 | `/changelog` | Show changelog entries |

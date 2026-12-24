@@ -112,7 +112,7 @@ Granting project trust allows Pi to load:
 
 Declining project trust skips those protected resources, except for the initial `sessionDir` lookup described above.
 
-Project memory follows the same trust boundary even though those two files do not by themselves trigger a trust prompt. When the project is not trusted, Pi loads neither file. Trusted notes are still editable model input, not verified facts. Every suggestion in `.pi/memory-suggestions.jsonl` must carry `text`, `source`, and a `YYYY-MM-DD` `date`; Pi renders it with `[re-verify]` and the model must check the source again before relying on it.
+Project memory follows the same trust boundary even though those two files do not by themselves trigger a trust prompt. When the project is not trusted, Pi loads neither file. Trusted notes are still editable model input, not verified facts. Every suggestion in `.pi/memory-suggestions.jsonl` must carry `text`, `source`, and a `YYYY-MM-DD` `date`; Pi renders it with `[re-verify]` and the model must check the source again before relying on it. The model cannot write either file: its `propose_memory` tool only records a proposal in the session, and the user saves or discards each proposal with `/remember`.
 
 Context files such as `AGENTS.override.md`, `AGENTS.md`, and `CLAUDE.md` load regardless of project trust unless you disable context loading. Treat instructions in a folder as untrusted input even when you decline project trust.
 

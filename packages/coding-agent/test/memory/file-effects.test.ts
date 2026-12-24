@@ -34,6 +34,16 @@ describe("tool file effects", () => {
 		).toContain("may switch branches");
 	});
 
+	it("treats find as a read and find with -delete or -exec as unknown", () => {
+		expect(resolveToolFileEffects({ toolName: "bash", args: { command: "find src -name x.ts" }, cwd })).toEqual({
+			read: [join(cwd, "src"), join(cwd, "x.ts")],
+			modified: [],
+		});
+		expect(
+			resolveToolFileEffects({ toolName: "bash", args: { command: "find src -name x.ts -delete" }, cwd }).unknown,
+		).toContain("find may delete or write files");
+	});
+
 	it("marks unrecognised shell commands unknown instead of claiming no writes", () => {
 		expect(resolveToolFileEffects({ toolName: "bash", args: { command: "python build.py" }, cwd }).unknown).toContain(
 			'shell command "python" may modify files',

@@ -13,6 +13,9 @@ import { affectsSource, type ToolFileEffects } from "./file-effects.ts";
 /** Custom entry type for the latest task state and fact list on a branch. */
 export const TASK_MEMORY_ENTRY_TYPE = "pi.memory.task";
 
+/** The tool that writes task memory; the only write path besides staleness updates. */
+export const TASK_MEMORY_TOOL_NAME = "task_memory";
+
 /** Custom entry type written per tool call that touched files, keyed by tool call id. */
 export const FILE_EFFECTS_ENTRY_TYPE = "pi.memory.file-effects";
 
@@ -184,6 +187,20 @@ export function readTaskMemory(branch: SessionEntry[]): TaskMemorySnapshot {
 	return emptyTaskMemory();
 }
 
+/**
+ * Whether a `task_memory` call succeeded on the branch after its latest compaction (or ever, before
+ * the first one). Staleness updates also append snapshots, so the tool result decides, not the entry.
+ */
+export function taskMemoryWrittenSinceCompaction(branch: SessionEntry[]): boolean {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type === "compaction") return false;
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		if (entry.message.toolName === TASK_MEMORY_TOOL_NAME && !entry.message.isError) return true;
+	}
+	return false;
+}
+
 /** Persist a task memory snapshot as a branch custom entry and return the entry id. */
 export function writeTaskMemory(
 	sessionManager: Pick<SessionManager, "appendCustomEntry">,
@@ -208,9 +225,13 @@ export function resolveFactSourcePath(cwd: string, storedPath: string): string {
 	return isAbsolute(storedPath) ? storedPath : resolve(cwd, storedPath);
 }
 
+/** Prefix of a directory fingerprint that covers only the first entries of a larger tree. */
+const PARTIAL_FINGERPRINT_PREFIX = "partial:";
+
 function hashDirectory(directory: string): string {
 	const hash = createHash("sha256");
 	let count = 0;
+	let truncated = false;
 	const walk = (dir: string, prefix: string): void => {
 		let entries: string[];
 		try {
@@ -220,7 +241,10 @@ function hashDirectory(directory: string): string {
 		}
 		for (const name of entries) {
 			if (IGNORED_DIRECTORY_NAMES.has(name)) continue;
-			if (count >= DIRECTORY_FINGERPRINT_LIMIT) return;
+			if (count >= DIRECTORY_FINGERPRINT_LIMIT) {
+				truncated = true;
+				return;
+			}
 			const full = join(dir, name);
 			const rel = prefix ? `${prefix}/${name}` : name;
 			let stats: ReturnType<typeof statSync>;
@@ -240,13 +264,27 @@ function hashDirectory(directory: string): string {
 		}
 	};
 	walk(directory, "");
-	return hash.digest("hex");
+	const digest = hash.digest("hex");
+	// A tree past the limit is only partly covered: changes beyond the first entries go unseen.
+	return truncated ? `${PARTIAL_FINGERPRINT_PREFIX}${digest}` : digest;
 }
+
+/** Whether a fingerprint covers only part of a directory tree, so a recheck cannot clear it. */
+export function isPartialFingerprint(source: FactSource): boolean {
+	return source.fingerprint?.startsWith(PARTIAL_FINGERPRINT_PREFIX) === true;
+}
+
+/**
+ * Content hashes of source files keyed by absolute path, reused while the file's stat is unchanged.
+ * The owner (one session) keeps it, so the per-request recheck reads a file only after it changed.
+ */
+export type FingerprintCache = Map<string, { size: number; mtimeMs: number; ino: number; fingerprint: string }>;
 
 /** Fingerprint a source file or directory at the current moment. */
 export function fingerprintSource(
 	cwd: string,
 	storedPath: string,
+	cache?: FingerprintCache,
 ): { kind: "file" | "directory" | "missing"; fingerprint: string } {
 	const absolutePath = resolveFactSourcePath(cwd, storedPath);
 	if (!existsSync(absolutePath)) return { kind: "missing", fingerprint: "" };
@@ -255,10 +293,16 @@ export function fingerprintSource(
 		if (stats.isDirectory()) {
 			return { kind: "directory", fingerprint: hashDirectory(absolutePath) };
 		}
-		if (stats.size <= FILE_HASH_LIMIT_BYTES) {
-			return { kind: "file", fingerprint: createHash("sha256").update(readFileSync(absolutePath)).digest("hex") };
+		if (stats.size > FILE_HASH_LIMIT_BYTES) {
+			return { kind: "file", fingerprint: `stat:${stats.size}:${stats.mtimeMs}` };
 		}
-		return { kind: "file", fingerprint: `stat:${stats.size}:${stats.mtimeMs}` };
+		const cached = cache?.get(absolutePath);
+		if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs && cached.ino === stats.ino) {
+			return { kind: "file", fingerprint: cached.fingerprint };
+		}
+		const fingerprint = createHash("sha256").update(readFileSync(absolutePath)).digest("hex");
+		cache?.set(absolutePath, { size: stats.size, mtimeMs: stats.mtimeMs, ino: stats.ino, fingerprint });
+		return { kind: "file", fingerprint };
 	} catch {
 		return { kind: "missing", fingerprint: "" };
 	}
@@ -286,30 +330,31 @@ function snapshotSources(cwd: string, sourcePaths: string[]): FactSource[] {
 export function refreshTaskMemoryStaleness(
 	snapshot: TaskMemorySnapshot,
 	cwd: string,
+	cache?: FingerprintCache,
 	now: string = new Date().toISOString(),
 ): { snapshot: TaskMemorySnapshot; changed: boolean } {
 	let changed = false;
 	const facts = snapshot.facts.map((fact) => {
 		if (fact.status !== "verified" || fact.sources.length === 0) return fact;
-		for (const source of fact.sources) {
-			const current = fingerprintSource(cwd, source.path);
-			if (current.kind === "missing") {
-				changed = true;
-				return { ...fact, status: "stale" as const, staleReason: `source missing: ${source.path}` };
-			}
-			if (source.kind !== current.kind || source.fingerprint !== current.fingerprint) {
-				changed = true;
-				return {
-					...fact,
-					status: "stale" as const,
-					staleReason: `source changed since verification: ${source.path}`,
-				};
-			}
-		}
-		return fact;
+		const staleReason = changedSourceReason(fact, cwd, cache);
+		if (!staleReason) return fact;
+		changed = true;
+		return { ...fact, status: "stale" as const, staleReason };
 	});
 	if (!changed) return { snapshot, changed: false };
 	return { snapshot: { ...snapshot, updatedAt: now, facts }, changed: true };
+}
+
+/** Why a fact's sources no longer match their verified fingerprints, or undefined when all match. */
+function changedSourceReason(fact: TaskFact, cwd: string, cache: FingerprintCache | undefined): string | undefined {
+	for (const source of fact.sources) {
+		const current = fingerprintSource(cwd, source.path, cache);
+		if (current.kind === "missing") return `source missing: ${source.path}`;
+		if (source.kind !== current.kind || source.fingerprint !== current.fingerprint) {
+			return `source changed since verification: ${source.path}`;
+		}
+	}
+	return undefined;
 }
 
 function sourceChangedByModification(cwd: string, source: FactSource, modifiedPaths: string[]): string | undefined {
@@ -334,14 +379,15 @@ function sourceChangedByModification(cwd: string, source: FactSource, modifiedPa
 }
 
 /**
- * Invalidate facts whose sources a tool call touched. Unknown effects from a call that may write
- * mark every fact with sources stale, because the change cannot be attributed safely.
+ * Invalidate facts whose sources a tool call touched. For a call with unknown effects, every
+ * verified fact's sources are fingerprinted again: the ones that changed go stale, the rest stay.
  */
 export function applyToolFileEffects(
 	snapshot: TaskMemorySnapshot,
 	effects: ToolFileEffects,
 	toolName: string,
 	cwd: string,
+	cache?: FingerprintCache,
 	now: string = new Date().toISOString(),
 ): { snapshot: TaskMemorySnapshot; changed: boolean } {
 	if (effects.modified.length === 0 && !effects.unknown) return { snapshot, changed: false };
@@ -350,12 +396,16 @@ export function applyToolFileEffects(
 		// Only a fact that was trusted can become untrusted. An unverified fact is already untrusted.
 		if (fact.status !== "verified" || fact.sources.length === 0) return fact;
 		if (effects.unknown) {
-			changed = true;
-			return {
-				...fact,
-				status: "stale" as const,
-				staleReason: `possibly affected by ${effects.unknown}; re-verify`,
-			};
+			// The call's paths are unknown, but its result is on disk: a fingerprint recheck finds the
+			// sources it changed. Only a partly fingerprinted directory cannot be cleared that way.
+			const partial = fact.sources.find(isPartialFingerprint);
+			const staleReason = partial
+				? `possibly affected by ${effects.unknown}; ${partial.path} is too large to recheck; re-verify`
+				: changedSourceReason(fact, cwd, cache);
+			if (staleReason) {
+				changed = true;
+				return { ...fact, status: "stale" as const, staleReason };
+			}
 		}
 		for (const source of fact.sources) {
 			const modified = sourceChangedByModification(cwd, source, effects.modified);
@@ -576,22 +626,49 @@ export function renderTaskState(snapshot: TaskMemorySnapshot): string {
 	].join("\n");
 }
 
-/** Render facts for the fixed `task_facts` prompt section. Stale facts stay visible with the reason. */
-export function renderTaskFacts(snapshot: TaskMemorySnapshot): string {
+/** Default token budget of the rendered `task_facts` section. */
+export const DEFAULT_TASK_FACTS_BUDGET = 2000;
+
+/** Which facts give way first when the section is over budget: stale, then unverified, then verified. */
+const FACT_DROP_ORDER: readonly FactStatus[] = ["stale", "unverified", "verified"];
+
+/**
+ * Render facts for the fixed `task_facts` prompt section. Stale facts stay visible with the reason.
+ * Over `budgetTokens`, the oldest facts of the least trusted status are left out, in stored order
+ * otherwise, and one line names them: they stay stored and the model can remove or re-verify them.
+ */
+export function renderTaskFacts(snapshot: TaskMemorySnapshot, budgetTokens = DEFAULT_TASK_FACTS_BUDGET): string {
 	if (snapshot.facts.length === 0) return "(none)";
-	return snapshot.facts
-		.map((fact) => {
-			const sources =
-				fact.sources.length === 0
-					? "no recorded source"
-					: `sources: ${fact.sources.map((source) => source.path).join(", ")}`;
-			const verification =
-				fact.status === "verified"
-					? `verified by ${fact.verifiedBy ?? "unknown"}${fact.verifiedAt ? ` at ${fact.verifiedAt}` : ""}`
-					: fact.status === "stale"
-						? `STALE, re-verify before relying on it${fact.staleReason ? `: ${fact.staleReason}` : ""}`
-						: "UNVERIFIED, verify before relying on it";
-			return `- [${fact.status}] ${fact.statement} (${sources}; ${verification})`;
-		})
-		.join("\n");
+	const lines = snapshot.facts.map(renderFact);
+	// Same estimate as the context-instructions budget: four characters per token.
+	let total = lines.reduce((sum, line) => sum + line.length + 1, 0);
+	const omitted = new Set<number>();
+	for (const status of FACT_DROP_ORDER) {
+		for (let index = 0; index < snapshot.facts.length && total > budgetTokens * 4; index++) {
+			if (snapshot.facts[index].status !== status) continue;
+			omitted.add(index);
+			total -= lines[index].length + 1;
+		}
+	}
+	const shown = lines.filter((_line, index) => !omitted.has(index));
+	if (omitted.size === 0) return shown.join("\n");
+	const ids = snapshot.facts.filter((_fact, index) => omitted.has(index)).map((fact) => fact.id);
+	shown.push(
+		`(${ids.length} more fact(s) not shown to stay within the memory budget: ${ids.join(", ")}. They remain stored; remove facts that no longer matter with task_memory removeFactIds.)`,
+	);
+	return shown.join("\n");
+}
+
+function renderFact(fact: TaskFact): string {
+	const sources =
+		fact.sources.length === 0
+			? "no recorded source"
+			: `sources: ${fact.sources.map((source) => source.path).join(", ")}`;
+	const verification =
+		fact.status === "verified"
+			? `verified by ${fact.verifiedBy ?? "unknown"}${fact.verifiedAt ? ` at ${fact.verifiedAt}` : ""}`
+			: fact.status === "stale"
+				? `STALE, re-verify before relying on it${fact.staleReason ? `: ${fact.staleReason}` : ""}`
+				: "UNVERIFIED, verify before relying on it";
+	return `- [${fact.status}] ${fact.statement} (${sources}; ${verification})`;
 }

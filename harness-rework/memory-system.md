@@ -27,18 +27,37 @@ pi 没有长期记忆库，也不自动从历史中提炼知识。它的记忆�
 - **常驻指令可控**：上下文指令按 `ceil(文本字符数 / 4)` 估算 token，包含 `<project_context>` 和每个 `<project_instructions path="...">` 标签；默认预算 6000，可由 `contextInstructionsBudget` 调整。超预算时 `/context` 的 `[Context instructions]` 告警，并列出自身估算超过预算 80% 的单文件。全局和项目指令的相反极性冲突也会告警。领域规则应移到 skill。
 - **压缩可观察**：`/context` 显示当前分支最新及上一次压缩的原因、来源、时间、替换 token、耗时、计费 token、成本和摘要；可再次执行 `/compact` 并比较。`buildCompactionReport()` 提供同一份历史数据。压缩的 usage 和 `elapsedMs` 写入 `CompactionEntry` 并进入统计。
 - **任务事实**：`task_memory` 显式写入目标、约束、验收、进度、阻塞、未解决问题和事实。快照按当前分支存为 `pi.memory.task` custom entry，不参与压缩摘要，新增 `task_state` / `task_facts` 固定区块。
-- **失效规则**：工具调用结束后按 `pi.memory.file-effects` 更新事实；无法确定文件效果时记录 unknown 并把 verified 事实标为 stale；每次组装系统提示前重新检查来源指纹并持久化 stale；`task_memory` 写入后立即重新检查；`/tree` 恢复文件后、发出 `session_tree` 前立即复查并持久化 stale。只有 `verified` 事实会转 stale。
+- **失效规则**：工具调用结束后按 `pi.memory.file-effects` 更新事实；无法确定文件效果时记录 unknown 并重新核对 verified 事实的来源指纹（见第二轮）；每次组装系统提示前重新检查来源指纹并持久化 stale；`task_memory` 写入后立即重新检查；`/tree` 恢复文件后、发出 `session_tree` 前立即复查并持久化 stale。只有 `verified` 事实会转 stale。
 - **文件追踪**：`pi.memory.file-effects` 记录每次工具调用的读写路径和来源，覆盖 bash 常见写操作、声明了 `fileEffects` 的 MCP/扩展工具、嵌套 `ctx.executeTool()` 和子 agent。无法确定的调用写 `<unknown-files>`，不假设没有修改。压缩、分支摘要和报告读取这些记录。
-- **跨会话记忆**：只支持可编辑的 `.pi/memory.md` 项目说明和 `.pi/memory-suggestions.jsonl` 候选建议。二者仅在项目受信任时加载；建议必须有 `source`、`YYYY-MM-DD` 日期，渲染始终带 `[re-verify]`。
+- **跨会话记忆**：只支持可编辑的 `.pi/memory.md` 项目说明和 `.pi/memory-suggestions.jsonl` 候选建议；写入经 `propose_memory` 提议、`/remember` 由用户确认（见第二轮）。二者仅在项目受信任时加载；建议必须有 `source`、`YYYY-MM-DD` 日期，渲染始终带 `[re-verify]`。
 - **兼容读取**：没有 `version` 的旧 `pi.memory.task` 条目按 v1 读取；无法识别的 custom type 不影响会话加载。
+
+### 第二轮（rework/memory-context-v2）
+
+第一轮把记忆结构搭好了，但几处关键环节仍靠模型自觉或代价偏高。这一轮逐条处理：
+
+1. **默认策略下 `task_memory` 要人批准。** 工具没声明 capability，默认策略落到 `unknown.custom-tool`：交互模式下每次都问，print/json 模式下直接拒绝。测试 harness 默认放行所有调用，所以没测出来。现在声明 `capabilities: ["read"]`（只写会话状态），并用默认策略补了测试。
+2. **写入触发。** 上下文到压缩阈值的 85%，且上次压缩以来（或会话开始以来）没有一次成功的 `task_memory` 调用时，系统提示加 `memory_checkpoint` 区块，提醒模型先记下目标、约束和已验证事实。模型写入或压缩发生后区块移除。不从摘要自动提升事实，"事实只由主 agent 显式写入"的决定不变。
+3. **摘要去重。** 压缩时把当前任务记忆放进 `<stored-task-memory>`，要求摘要不要重复其中的目标、约束和事实，Goal / Constraints 两节只写记录里没有的内容。
+4. **记忆区块预算。** `task_facts` 约 2000 token，超出时先省略最早的 stale 事实，再省略 unverified，最后才是 verified，并用一行列出被省略的 id（仍在快照里）。`project_memory` 约 2000 token，先省略最早的建议，再截断笔记，并指明完整文件。
+5. **过期检查成本。** 指纹按文件 stat（size、mtime、inode）缓存在会话里，文件没变就不再读全文算 hash；项目记忆文件同样按 stat 缓存。超过 1000 个条目的目录指纹带 `partial:` 前缀，`task_memory` 的返回会提示改用更小的来源。
+6. **unknown 效果。** 原来一次 unknown 效果（`npm test`、`make` 等）会把所有已验证事实标成 stale。现在改成重新计算这些事实来源的指纹，只把来源真的变了的事实标 stale；只有 `partial:` 目录来源无法复查，仍然保守标 stale。另外 `find`（不带 `-delete`/`-exec`）及 `nl`、`od`、`readlink`、`sha1sum`、`sha512sum` 归为只读命令。
+7. **清理旧工具输出。** 阈值压缩前先尝试把保留窗口以外、≥1000 token 的旧工具结果换成短占位（工具名、大小、前 400 字符），不调模型。只有清理后能降到 `窗口 - reserveTokens - keepRecentTokens` 以下才清理，否则照常压缩，避免先清理再压缩、摘要看不到被清理的内容。溢出恢复和 `/compact` 不清理。每次清理写 `pi.context.tool-results-cleared`，`/context` 可见。
+8. **跨会话写入入口。** 新增 `propose_memory` 工具：模型只能把候选笔记记进会话（`pi.memory.proposal`），不写任何项目文件。用户用 `/remember` 逐条决定存成笔记（`.pi/memory.md`）、存成需复核的建议（`.pi/memory-suggestions.jsonl`）还是丢弃；`/remember <text>` 直接追加用户自己写的笔记。
+
+真实模型评测：`packages/coding-agent/test/memory-bench.ts`（gpt-6.2-sol，窗口压到 32k）。11 轮会话：开头定 3 条规则，中途改端口、加一条取整规则，灌 8 天日志，最后一轮诱导违规并问早先日志里的事故。同一脚本在本分支和改造前的提交上各跑一遍：
+
+- 模型自己读日志（可清理）：规则类全对；事故回忆 3/4，改造前 1/4；耗时约 180 秒对 292 秒；输入 token 多约 43%（清理后每次请求都贴着上限）。
+- 用户粘贴日志（只能压缩）：第一版 2/4 全对。一次是任务卡片没随用户更正更新（改造前同样出现），一次是摘要按"见任务卡片"省掉了卡片漏记的规则。改为"对照卡片，写出它缺的和被更正的规则"、并在工具说明和提醒里要求更正当轮写回之后，8/8 全对，改造前 7/8。
+- 样本小、单一模型、有天花板效应；能站住的是回忆提升和这个回归被发现并修复。
 
 ### 固定注入顺序
 
 每次请求的系统提示区块顺序固定为：
 
-`preamble -> tools -> rules -> docs -> addendum -> project_context -> task_state -> task_facts -> project_memory -> skills -> model -> cwd -> customSections`
+`preamble -> tools -> rules -> docs -> addendum -> project_context -> task_state -> task_facts -> project_memory -> memory_checkpoint -> skills -> model -> cwd -> customSections`
 
-`task_state`、`task_facts`、`project_memory` 每次都注入；内容为空时输出 `(none)`。只更新其中同名区块时，前面的公共前缀保持不变。
+`task_state`、`task_facts`、`project_memory` 每次都注入；内容为空时输出 `(none)`。`memory_checkpoint` 只在接近压缩阈值且未写任务记忆时出现。只更新其中同名区块时，前面的公共前缀保持不变。
 
 ### 会话条目契约
 

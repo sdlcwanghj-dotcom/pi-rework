@@ -40,6 +40,22 @@ A provider context-overflow error or an early final `stopReason: "length"` can s
 
 You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
 
+### Clearing old tool output first
+
+Before a threshold compaction, Pi tries a cheaper step. Tool results older than the newest `keepRecentTokens` and at least 1000 estimated tokens large are replaced with a short stub through `context_edit` entries: the tool name, the result's size, and its first 400 characters. The stub tells the model to run the tool again if it needs the output. No summarization request is made, and the raw results stay in the session file.
+
+Pi clears only when that alone brings the context to at most `contextWindow - reserveTokens - keepRecentTokens`, room for one more kept window. Otherwise the next turn would compact anyway, and the summary would then miss the cleared output, so nothing is cleared and the compaction runs as usual. Overflow recovery and `/compact` never clear; they always compact.
+
+Example: a 200k window with the default settings compacts at 183,616 tokens. If the context is at 190k and old `read` and `bash` results add up to 60k, clearing them leaves about 130k, under the 163,616 limit, so Pi clears instead of summarizing. Each pass records a `pi.context.tool-results-cleared` custom entry (`count`, `tokensFreed`, `tokensBefore`), and `/context` shows the latest pass.
+
+Clearing changes the context from the first cleared result onward, so it costs the prompt cache what a compaction costs; it runs only where a compaction would.
+
+### Task memory and the summary
+
+When the branch has task memory (`task_memory`), the summarization prompt includes it in a `<stored-task-memory>` block and tells the summarizer not to repeat what it already holds correctly: that record is re-injected verbatim after compaction. The summarizer still lists every user rule the record lacks and every rule the conversation corrected later, since the model writes the record and can leave it incomplete or out of date; without that, the summary would no longer hold the only other copy. `CompactionPreparation.taskMemory` carries the rendered record for extensions.
+
+When the context reaches 85% of the compaction threshold and no `task_memory` call has succeeded since the last compaction (or since the session started), Pi adds a `memory_checkpoint` system prompt section asking the model to record its goal, constraints, and verified facts first. The section is removed again once the model writes task memory or compaction runs.
+
 ### How It Works
 
 1. **Find cut point**: Walk backwards through the finalized session projection, accumulating token estimates until `keepRecentTokens` (default 20k, configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`) is reached

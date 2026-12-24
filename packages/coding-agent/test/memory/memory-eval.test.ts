@@ -390,4 +390,74 @@ describe("memory evaluation", () => {
 			rmSync(cwd, { recursive: true, force: true });
 		}
 	});
+
+	it("gives the summarizer the stored task memory and tells it not to restate it", async () => {
+		const snapshot = updateTaskMemory(
+			{
+				version: 1,
+				updatedAt: "",
+				task: { constraints: [], acceptance: [], blockers: [], openQuestions: [] },
+				facts: [],
+			},
+			{ task: { goal: "ship memory", constraints: ["Keep the wire format"] } },
+			"/repo",
+		);
+		const message = (index: number, role: "user" | "assistant"): SessionEntry =>
+			({
+				type: "message",
+				id: `m${index}`,
+				parentId: index === 0 ? "memory-1" : `m${index - 1}`,
+				timestamp: "",
+				message:
+					role === "user"
+						? {
+								role,
+								content: [{ type: "text", text: `question ${index} ${"q".repeat(400)}` }],
+								timestamp: index,
+							}
+						: { ...fauxAssistantMessage(`answer ${index} ${"a".repeat(400)}`), timestamp: index },
+			}) as SessionEntry;
+		const branch: SessionEntry[] = [
+			{
+				type: "custom",
+				id: "memory-1",
+				parentId: null,
+				timestamp: "",
+				customType: "pi.memory.task",
+				data: snapshot,
+			},
+		];
+		for (let index = 0; index < 8; index++) branch.push(message(index, index % 2 === 0 ? "user" : "assistant"));
+		const preparation = prepareCompaction(
+			branch,
+			{ enabled: true, reserveTokens: 100, keepRecentTokens: 200 },
+			"/repo",
+		);
+		if (!preparation) throw new Error("expected a compaction preparation");
+		expect(preparation.taskMemory).toContain("Keep the wire format");
+
+		let prompt = "";
+		await compact(
+			preparation,
+			createModel(),
+			"key",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			summaryStream("summary", (context) => {
+				prompt = textOf(context);
+			}),
+		);
+		expect(prompt).toContain("<stored-task-memory>");
+		expect(prompt).toContain("Keep the wire format");
+		expect(prompt).toContain("every one the conversation changed or corrected later");
+
+		const emptyMemory = {
+			...branch[0],
+			data: { version: 1, updatedAt: "", task: { constraints: [] }, facts: [] },
+		} as SessionEntry;
+		const withoutMemory = prepareCompaction([emptyMemory, ...branch.slice(1)], preparation.settings, "/repo");
+		expect(withoutMemory?.taskMemory).toBeUndefined();
+	});
 });

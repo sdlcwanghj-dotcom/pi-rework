@@ -43,6 +43,11 @@ export interface BuildSystemPromptOptions {
 	taskFacts?: string;
 	/** Editable project memory and re-verifiable suggestions, rendered as `project_memory`. */
 	projectMemory?: string;
+	/**
+	 * Reminder that compaction is near and task memory has not been written since the last one,
+	 * rendered as `memory_checkpoint`. Absent otherwise, so the section is removed again.
+	 */
+	memoryCheckpoint?: string;
 	/** Pre-loaded skills. */
 	skills?: Skill[];
 }
@@ -66,6 +71,7 @@ export type NormalizedBuildSystemPromptOptions = BuildSystemPromptOptions & {
 	taskState?: string;
 	taskFacts?: string;
 	projectMemory?: string;
+	memoryCheckpoint?: string;
 	skills: Skill[];
 };
 
@@ -97,6 +103,7 @@ export function normalizeBuildSystemPromptOptions(input: BuildSystemPromptOption
 		taskState: input.taskState,
 		taskFacts: input.taskFacts,
 		projectMemory: input.projectMemory,
+		memoryCheckpoint: input.memoryCheckpoint,
 		skills: (input.skills ?? []).map((skill) => ({ ...skill })),
 	};
 }
@@ -172,6 +179,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 		taskState,
 		taskFacts,
 		projectMemory,
+		memoryCheckpoint,
 		skills,
 	} = options;
 
@@ -207,6 +215,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 	if (taskState !== undefined) promptSections.task_state = taskState.trim() || "(none)";
 	if (taskFacts !== undefined) promptSections.task_facts = taskFacts.trim() || "(none)";
 	if (projectMemory !== undefined) promptSections.project_memory = projectMemory.trim() || "(none)";
+	if (memoryCheckpoint) promptSections.memory_checkpoint = memoryCheckpoint;
 	// A hidden reader is still reachable through another tool, so skills stay but the hint names no tool.
 	const readers = ["read", "bash"] as const;
 	const skillFileReadTool =
