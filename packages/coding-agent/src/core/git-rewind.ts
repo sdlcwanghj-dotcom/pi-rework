@@ -50,6 +50,11 @@ export interface GitCheckpointRecord {
 	worktree: string;
 	/** Session directory relative to the worktree root (POSIX style), or empty at the root. */
 	scope: string;
+	/**
+	 * Set when `/tree` recorded the files it arrived with on an entry that already existed. Such a
+	 * record says what the files were on that visit, not what they were when the entry was made.
+	 */
+	landing?: true;
 }
 
 /** A parsed checkpoint entry in session file order. */
@@ -60,9 +65,10 @@ export interface GitCheckpointEntry {
 
 /** Choices offered before a `/tree` navigation restores files. */
 export const TREE_RESTORE_CHOICE = "Restore files and navigate";
+export const TREE_RESTORE_ORIGINAL_CHOICE = "Restore original files and navigate";
+export const TREE_RESTORE_LATEST_CHOICE = "Restore latest files and navigate";
 export const TREE_KEEP_CHOICE = "Navigate without restoring files";
 export const TREE_CANCEL_CHOICE = "Cancel navigation";
-const TREE_CHOICES = [TREE_RESTORE_CHOICE, TREE_KEEP_CHOICE, TREE_CANCEL_CHOICE];
 
 const MAX_DIFF_LINES = 20;
 const MAX_DIRTY_LINES = 10;
@@ -87,6 +93,7 @@ export function parseGitCheckpointRecord(value: unknown): GitCheckpointRecord | 
 		anchorId: typeof data.anchorId === "string" ? data.anchorId : null,
 		worktree: data.worktree,
 		scope: data.scope,
+		...(data.landing === true ? { landing: true } : {}),
 	};
 }
 
@@ -125,7 +132,28 @@ export interface TreeRewindPlan {
 	/** Checkpoint recording the workspace as it is left. */
 	departure: GitCheckpointRecord;
 	/** Checkpoint the user confirmed restoring, applied once navigation succeeds. */
-	restore?: { target: GitCheckpointRecord; workspaceTree: string };
+	restore?: {
+		target: GitCheckpointRecord;
+		workspaceTree: string;
+		/** Paths `workspaceTree` was captured with beyond the ones git does not ignore. */
+		alsoPaths: string[];
+	};
+	/** Entry the navigation goes to; the leaf differs from it when a branch summary is added there. */
+	destinationId: string | null;
+}
+
+/** Files a `/tree` navigation can restore, and the choice that restores them. */
+interface RestoreCandidate {
+	choice: string;
+	heading: string;
+	target: GitCheckpointRecord;
+}
+
+/** Changes one candidate would make to the working tree. */
+interface RestorePreview extends RestoreCandidate {
+	changes: GitFileChange[];
+	/** Changed paths this session's tools did not write. */
+	dirty: string[];
 }
 
 /** The outcome of preparing a `/tree` navigation. */
@@ -164,41 +192,43 @@ export class GitFileRewind {
 
 		let plan: TreeRewindPlan | undefined;
 		try {
-			const current = await this.store.snapshot(repo);
-			const checkpoints = this.applicableCheckpoints(host.manager, repo);
-			const target = findPositionCheckpoint(
-				host.manager,
-				checkpoints,
-				destinationLeafId(host.manager, targetId),
-				repo,
-			);
-			const departure = await this.recordLeavingWorkspace(host, repo, current.tree, oldLeafId);
-			plan = { repo, departure };
-			if (!target || target.tree === current.tree) {
-				this.attributedWrites.clear();
-				return { kind: "continue", plan };
-			}
-			if (!(await this.store.hasObject(repo, target.tree))) {
+			const destinationId = destinationLeafId(host.manager, targetId);
+			const candidates: RestoreCandidate[] = [];
+			for (const candidate of restoreCandidates(findPositionFiles(host.manager, repo, destinationId))) {
+				if (await this.store.hasObject(repo, candidate.target.tree)) {
+					candidates.push(candidate);
+					continue;
+				}
 				host.ui.notify(
-					`File rewind unavailable: checkpoint ${shortId(target.checkpoint)} is missing from the repository.`,
+					`File rewind unavailable: checkpoint ${shortId(candidate.target.checkpoint)} is missing from the repository.`,
 					"warning",
 				);
-				this.attributedWrites.clear();
-				return { kind: "continue", plan };
 			}
+			// Capture what a restore could overwrite, also files git has come to ignore since then.
+			const treePaths = await Promise.all(
+				candidates.map((candidate) => this.store.treePaths(repo, candidate.target.tree)),
+			);
+			const alsoPaths = treePaths.flat();
+			const current = await this.store.snapshot(repo, alsoPaths);
+			const baseline = findPositionFiles(host.manager, repo, host.manager.getLeafId()).latest;
+			const departure = await this.recordLeavingWorkspace(host, repo, current.tree, oldLeafId);
+			plan = { repo, departure, destinationId };
 
-			const changes = await this.store.diffTrees(repo, current.tree, target.tree);
-			const dirty = await this.findUnattributedChanges(host.manager, repo, checkpoints, current.tree, changes);
+			const previews: RestorePreview[] = [];
+			for (const candidate of candidates) {
+				if (candidate.target.tree === current.tree) continue;
+				const changes = await this.store.diffTrees(repo, current.tree, candidate.target.tree);
+				const dirty = await this.findUnattributedChanges(repo, baseline, current.tree, changes);
+				previews.push({ ...candidate, changes, dirty });
+			}
 			this.attributedWrites.clear();
-			if (!host.hasUI) return { kind: "continue", plan };
+			if (previews.length === 0 || !host.hasUI) return { kind: "continue", plan };
 
-			const choice = await host.ui.select(buildRestorePrompt(target, changes, dirty), TREE_CHOICES, {
-				signal: host.signal,
-			});
+			const choices = [...previews.map((preview) => preview.choice), TREE_KEEP_CHOICE, TREE_CANCEL_CHOICE];
+			const choice = await host.ui.select(buildRestorePrompt(previews), choices, { signal: host.signal });
 			if (choice === TREE_CANCEL_CHOICE || choice === undefined) return { kind: "cancel" };
-			if (choice === TREE_RESTORE_CHOICE) {
-				plan.restore = { target, workspaceTree: current.tree };
-			}
+			const chosen = previews.find((preview) => preview.choice === choice);
+			if (chosen) plan.restore = { target: chosen.target, workspaceTree: current.tree, alsoPaths };
 			return { kind: "continue", plan };
 		} catch (error) {
 			this.attributedWrites.clear();
@@ -221,7 +251,8 @@ export class GitFileRewind {
 		try {
 			if (plan.restore) {
 				try {
-					const fresh = await this.store.snapshot(repo);
+					const { target, alsoPaths } = plan.restore;
+					const fresh = await this.store.snapshot(repo, alsoPaths);
 					currentTree = fresh.tree;
 					if (fresh.tree !== plan.restore.workspaceTree) {
 						host.ui.notify(
@@ -229,14 +260,19 @@ export class GitFileRewind {
 							"warning",
 						);
 					} else {
-						const result = await this.store.restoreTree(repo, fresh.tree, plan.restore.target.tree);
-						const restored = await this.store.snapshot(repo);
+						const result = await this.store.restoreTree(repo, fresh.tree, target.tree);
+						const restored = await this.store.snapshot(repo, await this.store.treePaths(repo, target.tree));
 						currentTree = restored.tree;
-						if (restored.tree === plan.restore.target.tree) {
-							landing = plan.restore.target;
+						if (restored.tree === target.tree) {
+							landing = target;
 							host.ui.notify(
 								`Restored ${result.written.length + result.deleted.length} file(s) from checkpoint ${shortId(landing.checkpoint)}.`,
 								"info",
+							);
+						} else if (result.kept.length > 0) {
+							host.ui.notify(
+								`File rewind: left ${result.kept.length} file(s) as they are because no checkpoint holds their current content: ${result.kept.slice(0, MAX_DIRTY_LINES).join(", ")}`,
+								"warning",
 							);
 						} else {
 							host.ui.notify(
@@ -260,7 +296,8 @@ export class GitFileRewind {
 			const anchorId = anchorForLeaf(host.manager, newLeafId);
 			const latest = latestCheckpointForAnchor(this.applicableCheckpoints(host.manager, repo), anchorId);
 			if (latest?.tree !== landing.tree) {
-				host.appendCheckpoint(recordForAnchor(landing, anchorId));
+				const isLanding = anchorId === anchorForLeaf(host.manager, plan.destinationId);
+				host.appendCheckpoint(recordForAnchor(landing, anchorId, isLanding));
 			}
 		} catch (error) {
 			this.reportError(host, "record tree navigation", error);
@@ -452,13 +489,11 @@ export class GitFileRewind {
 
 	/** Paths the confirmed restore would overwrite or delete that this session's write tools did not create. */
 	private async findUnattributedChanges(
-		manager: ReadonlySessionManager,
 		repo: GitRepository,
-		checkpoints: GitCheckpointRecord[],
+		baseline: GitCheckpointRecord | undefined,
 		currentTree: string,
 		restoreChanges: readonly GitFileChange[],
 	): Promise<string[]> {
-		const baseline = findPositionCheckpoint(manager, checkpoints, manager.getLeafId(), repo);
 		if (!baseline || !(await this.store.hasObject(repo, baseline.checkpoint))) return [];
 		const changedByRestore = new Set(restoreChanges.map((change) => change.path));
 		const changes = await this.store.diffTrees(repo, baseline.tree, currentTree);
@@ -580,36 +615,75 @@ function latestCheckpointForAnchor(
 	return undefined;
 }
 
-/**
- * The checkpoint describing the files at the position `leafId`: the latest checkpoint for that
- * entry, or the nearest ancestor that has one. Falls back to the position before the first entry.
- */
-function findPositionCheckpoint(
-	manager: ReadonlySessionManager,
-	checkpoints: readonly GitCheckpointRecord[],
-	leafId: string | null,
-	repo: GitRepository,
-): GitCheckpointRecord | undefined {
-	if (leafId === null) return latestCheckpointForAnchor(checkpoints, null);
-	let currentId: string | null = leafId;
-	while (currentId !== null) {
-		const entry = manager.getEntry(currentId);
-		if (!entry) break;
-		if (entry.type === "custom" && entry.customType === GIT_CHECKPOINT_CUSTOM_TYPE) {
-			const record = parseGitCheckpointRecord(entry.data);
-			if (record && record.worktree === repo.toplevel && record.scope === repo.scope) {
-				return latestCheckpointForAnchor(checkpoints, record.anchorId) ?? record;
-			}
-		} else {
-			const direct = latestCheckpointForAnchor(checkpoints, currentId);
-			if (direct) return direct;
-		}
-		currentId = entry.parentId;
-	}
-	return latestCheckpointForAnchor(checkpoints, null);
+/** File states recorded for one conversation position. */
+interface PositionFiles {
+	/** Files when the conversation first reached the position. Later visits never replace it. */
+	original?: GitCheckpointRecord;
+	/** Files the last time the session was at the position. */
+	latest?: GitCheckpointRecord;
 }
 
-function recordForAnchor(record: GitCheckpointRecord, anchorId: string | null): GitCheckpointRecord {
+/**
+ * The files recorded for the position `leafId`. A position without a record of its own, or first
+ * recorded by a later visit, has the files its nearest recorded ancestor had when the conversation
+ * went on from there: what another branch did at that ancestor afterwards does not count.
+ */
+function findPositionFiles(manager: ReadonlySessionManager, repo: GitRepository, leafId: string | null): PositionFiles {
+	const order = new Map<string, number>();
+	const byAnchor = new Map<string | null, Array<{ record: GitCheckpointRecord; order: number }>>();
+	const entries = manager.getEntries();
+	for (let i = 0; i < entries.length; i++) order.set(entries[i].id, i);
+	for (const { entry, record } of readGitCheckpointEntries(entries)) {
+		if (record.worktree !== repo.toplevel || record.scope !== repo.scope) continue;
+		const item = { record, order: order.get(entry.id) ?? 0 };
+		const items = byAnchor.get(record.anchorId);
+		if (items) items.push(item);
+		else byAnchor.set(record.anchorId, [item]);
+	}
+
+	const anchorId = anchorForLeaf(manager, leafId);
+	const own = byAnchor.get(anchorId) ?? [];
+	const latest = own[own.length - 1]?.record;
+	if (own.length > 0 && !own[0].record.landing) return { original: own[0].record, latest };
+
+	let child = anchorId === null ? undefined : manager.getEntry(anchorId);
+	while (child) {
+		const leftAt = order.get(child.id) ?? 0;
+		const before = (byAnchor.get(anchorForLeaf(manager, child.parentId)) ?? []).filter((item) => item.order < leftAt);
+		if (before.length > 0) {
+			const inherited = before[before.length - 1].record;
+			return { original: inherited, latest: latest ?? inherited };
+		}
+		child = child.parentId === null ? undefined : manager.getEntry(child.parentId);
+	}
+	return { latest };
+}
+
+/** The distinct file states a navigation can restore; both are offered when they differ. */
+function restoreCandidates({ original, latest }: PositionFiles): RestoreCandidate[] {
+	if (original && latest && original.tree !== latest.tree) {
+		return [
+			{
+				choice: TREE_RESTORE_ORIGINAL_CHOICE,
+				heading: "Original files, from when the conversation first reached this point",
+				target: original,
+			},
+			{
+				choice: TREE_RESTORE_LATEST_CHOICE,
+				heading: "Latest files, from the last time the session was at this point",
+				target: latest,
+			},
+		];
+	}
+	const target = latest ?? original;
+	return target ? [{ choice: TREE_RESTORE_CHOICE, heading: "Files at this point", target }] : [];
+}
+
+function recordForAnchor(
+	record: GitCheckpointRecord,
+	anchorId: string | null,
+	isLanding: boolean,
+): GitCheckpointRecord {
 	return {
 		checkpoint: record.checkpoint,
 		tree: record.tree,
@@ -618,36 +692,37 @@ function recordForAnchor(record: GitCheckpointRecord, anchorId: string | null): 
 		anchorId,
 		worktree: record.worktree,
 		scope: record.scope,
+		...(isLanding ? { landing: true } : {}),
 	};
 }
 
-function buildRestorePrompt(
-	target: GitCheckpointRecord,
-	changes: readonly GitFileChange[],
-	dirty: readonly string[],
-): string {
+function buildRestorePrompt(previews: readonly RestorePreview[]): string {
 	const lines: string[] = [
-		"Restore files to this checkpoint?",
-		"",
-		`Checkpoint ${shortId(target.checkpoint)}${
-			target.baseHead ? ` (base HEAD ${shortId(target.baseHead)})` : " (no commits yet)"
-		}`,
-		`Created ${target.createdAt}`,
-		"",
-		"Changes from the current working tree to the checkpoint:",
+		previews.length > 1 ? "Restore files to one of these checkpoints?" : "Restore files to this checkpoint?",
 	];
-	for (const change of changes.slice(0, MAX_DIFF_LINES)) {
-		const counts =
-			change.additions !== undefined || change.deletions !== undefined
-				? ` (+${change.additions ?? 0}/-${change.deletions ?? 0})`
-				: "";
-		lines.push(`  ${change.status} ${change.path}${counts}`);
-	}
-	if (changes.length > MAX_DIFF_LINES) lines.push(`  ... and ${changes.length - MAX_DIFF_LINES} more`);
-	if (dirty.length > 0) {
-		lines.push("", "Unattributed changes to these paths will be overwritten:");
-		for (const path of dirty.slice(0, MAX_DIRTY_LINES)) lines.push(`  ${path}`);
-		if (dirty.length > MAX_DIRTY_LINES) lines.push(`  ... and ${dirty.length - MAX_DIRTY_LINES} more`);
+	for (const { heading, target, changes, dirty } of previews) {
+		lines.push(
+			"",
+			`${heading}:`,
+			`Checkpoint ${shortId(target.checkpoint)}${
+				target.baseHead ? ` (base HEAD ${shortId(target.baseHead)})` : " (no commits yet)"
+			}`,
+			`Created ${target.createdAt}`,
+			"Changes from the current working tree to the checkpoint:",
+		);
+		for (const change of changes.slice(0, MAX_DIFF_LINES)) {
+			const counts =
+				change.additions !== undefined || change.deletions !== undefined
+					? ` (+${change.additions ?? 0}/-${change.deletions ?? 0})`
+					: "";
+			lines.push(`  ${change.status} ${change.path}${counts}`);
+		}
+		if (changes.length > MAX_DIFF_LINES) lines.push(`  ... and ${changes.length - MAX_DIFF_LINES} more`);
+		if (dirty.length > 0) {
+			lines.push("Unattributed changes to these paths will be overwritten:");
+			for (const path of dirty.slice(0, MAX_DIRTY_LINES)) lines.push(`  ${path}`);
+			if (dirty.length > MAX_DIRTY_LINES) lines.push(`  ... and ${dirty.length - MAX_DIRTY_LINES} more`);
+		}
 	}
 	lines.push("", "HEAD, the current branch, and the git index are not changed.");
 	return lines.join("\n");

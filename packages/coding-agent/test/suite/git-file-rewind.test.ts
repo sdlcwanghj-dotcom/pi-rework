@@ -26,6 +26,8 @@ import {
 	TREE_CANCEL_CHOICE,
 	TREE_KEEP_CHOICE,
 	TREE_RESTORE_CHOICE,
+	TREE_RESTORE_LATEST_CHOICE,
+	TREE_RESTORE_ORIGINAL_CHOICE,
 } from "../../src/core/git-rewind.ts";
 import {
 	emptyTaskMemory,
@@ -128,6 +130,34 @@ function rewindHost(
 async function recordPosition(rewind: GitFileRewind, manager: SessionManager, host: GitRewindHost, leafId: string) {
 	manager.branch(leafId);
 	await rewind.recordTurnBoundary(host);
+}
+
+/** Navigate to an assistant entry the way `/tree` does, answering the restore prompt with `choice`. */
+async function navigate(dir: string, manager: SessionManager, targetId: string, choice: string) {
+	const rewind = new GitFileRewind(dir);
+	const offered: string[][] = [];
+	const fixture = rewindHost(manager, async (_title, options) => {
+		offered.push(options);
+		return choice;
+	});
+	const preparation = await rewind.beforeTreeNavigation(fixture.host, targetId, manager.getLeafId());
+	if (preparation.kind === "continue") {
+		manager.branch(targetId);
+		await rewind.afterTreeNavigation(fixture.host, preparation.plan, targetId);
+	}
+	return { offered, prompts: fixture.prompts, notifications: fixture.notifications.map((item) => item.message) };
+}
+
+/** Append one settled turn whose work leaves README.md with `content`. */
+async function turn(dir: string, manager: SessionManager, content: string): Promise<string> {
+	const rewind = new GitFileRewind(dir);
+	const { host } = rewindHost(manager);
+	await rewind.recordTurnBoundary(host);
+	manager.appendMessage(userMsg("prompt"));
+	writeFileSync(join(dir, "README.md"), content);
+	const answer = manager.appendMessage(assistantMsg("answer"));
+	await rewind.recordTurnBoundary(host);
+	return answer;
 }
 
 describe("GitCheckpointStore", () => {
@@ -248,6 +278,59 @@ describe("GitCheckpointStore", () => {
 		expect(readFileSync(join(dir, "sub", "only.txt"), "utf8")).toBe("sub changed\n");
 		expect(readFileSync(join(dir, "root.txt"), "utf8")).toBe("root user edit\n");
 	});
+
+	it("restores line endings and filtered files as git checks them out", async () => {
+		const dir = initRepo();
+		git(dir, ["config", "filter.fake-lfs.clean", "sed s/REAL/POINTER/"]);
+		git(dir, ["config", "filter.fake-lfs.smudge", "sed s/POINTER/REAL/"]);
+		// The root attributes apply to a session in `sub`, whose checkpoints do not hold them.
+		writeFileSync(join(dir, ".gitattributes"), "*.bin filter=fake-lfs\n");
+		mkdirSync(join(dir, "sub"));
+		writeFileSync(join(dir, "sub", ".gitattributes"), "*.bat text eol=crlf\n");
+		writeFileSync(join(dir, "sub", "a.bin"), "REAL 1\n");
+		writeFileSync(join(dir, "sub", "a.bat"), "one\r\n");
+		for (const cwd of [dir, join(dir, "sub")]) {
+			const store = new GitCheckpointStore();
+			const repo = (await store.resolveRepository(cwd))!;
+			const saved = await store.snapshot(repo);
+			writeFileSync(join(dir, "sub", "a.bin"), "REAL 2\n");
+			writeFileSync(join(dir, "sub", "a.bat"), "two\r\n");
+			rmSync(join(dir, "sub", ".gitattributes"));
+			await store.restoreTree(repo, (await store.snapshot(repo)).tree, saved.tree);
+			expect(readFileSync(join(dir, "sub", "a.bin"), "utf8")).toBe("REAL 1\n");
+			expect(readFileSync(join(dir, "sub", "a.bat"), "utf8")).toBe("one\r\n");
+			expect((await store.snapshot(repo)).tree).toBe(saved.tree);
+		}
+	});
+
+	it("changes no file when a checkpoint object is missing", async () => {
+		const dir = initRepo();
+		const store = new GitCheckpointStore();
+		const repo = (await store.resolveRepository(dir))!;
+		writeFileSync(join(dir, "README.md"), "lost content\n");
+		const saved = await store.snapshot(repo);
+		const oid = git(dir, ["rev-parse", `${saved.tree}:README.md`]).trim();
+		writeFileSync(join(dir, "README.md"), "current\n");
+		writeFileSync(join(dir, "new.txt"), "new\n");
+		const current = await store.snapshot(repo);
+		rmSync(join(dir, ".git", "objects", oid.slice(0, 2), oid.slice(2)), { force: true });
+		await expect(store.restoreTree(repo, current.tree, saved.tree)).rejects.toThrow();
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("current\n");
+		expect(existsSync(join(dir, "new.txt"))).toBe(true);
+	});
+
+	it("never overwrites a file the current tree does not hold", async () => {
+		const dir = initRepo();
+		const store = new GitCheckpointStore();
+		const repo = (await store.resolveRepository(dir))!;
+		writeFileSync(join(dir, "local.cfg"), "v1\n");
+		const checkpoint = await store.createCheckpoint(repo, await store.snapshot(repo));
+		writeFileSync(join(dir, ".gitignore"), "local.cfg\n");
+		writeFileSync(join(dir, "local.cfg"), "v2\n");
+		const result = await store.restoreCheckpoint(repo, checkpoint.commit);
+		expect(result.kept).toEqual(["local.cfg"]);
+		expect(readFileSync(join(dir, "local.cfg"), "utf8")).toBe("v2\n");
+	});
 });
 
 describe("GitFileRewind", () => {
@@ -307,6 +390,90 @@ describe("GitFileRewind", () => {
 		if (kept.kind === "continue") await rewind.afterTreeNavigation(fixture.host, kept.plan, manager.getLeafId());
 		expect(manager.getLeafId()).toBe(a1);
 		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("state two\n");
+	});
+
+	it("keeps a position's original files after navigating there without restoring", async () => {
+		const dir = initRepo();
+		const manager = SessionManager.inMemory(dir);
+		const start = await turn(dir, manager, "base\n");
+		const idea = await turn(dir, manager, "idea one\n");
+
+		await navigate(dir, manager, start, TREE_KEEP_CHOICE);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("idea one\n");
+		await navigate(dir, manager, idea, TREE_KEEP_CHOICE);
+		const back = await navigate(dir, manager, start, TREE_RESTORE_ORIGINAL_CHOICE);
+		expect(back.offered).toEqual([[TREE_RESTORE_ORIGINAL_CHOICE, TREE_KEEP_CHOICE, TREE_CANCEL_CHOICE]]);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("base\n");
+	});
+
+	it("offers the original and the latest files of a position edited before another branch", async () => {
+		const dir = initRepo();
+		const manager = SessionManager.inMemory(dir);
+		const start = await turn(dir, manager, "base\n");
+		const first = await turn(dir, manager, "idea one\n");
+		await navigate(dir, manager, start, TREE_RESTORE_CHOICE);
+		writeFileSync(join(dir, "README.md"), "hand edit\n");
+		const second = await turn(dir, manager, "idea two\n");
+
+		const latest = await navigate(dir, manager, start, TREE_RESTORE_LATEST_CHOICE);
+		expect(latest.offered[0]).toEqual([
+			TREE_RESTORE_ORIGINAL_CHOICE,
+			TREE_RESTORE_LATEST_CHOICE,
+			TREE_KEEP_CHOICE,
+			TREE_CANCEL_CHOICE,
+		]);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("hand edit\n");
+		await navigate(dir, manager, second, TREE_RESTORE_CHOICE);
+		await navigate(dir, manager, start, TREE_RESTORE_ORIGINAL_CHOICE);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("base\n");
+		await navigate(dir, manager, first, TREE_RESTORE_CHOICE);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("idea one\n");
+	});
+
+	it("gives an entry without a checkpoint the files its branch had, not another branch's", async () => {
+		const dir = initRepo();
+		const manager = SessionManager.inMemory(dir);
+		const start = await turn(dir, manager, "base\n");
+		const unrecorded = manager.appendMessage(assistantMsg("no checkpoint here"));
+		manager.branch(start);
+		writeFileSync(join(dir, "README.md"), "hand edit\n");
+		await turn(dir, manager, "idea two\n");
+		await navigate(dir, manager, unrecorded, TREE_RESTORE_CHOICE);
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("base\n");
+	});
+
+	it("brings back a file that git came to ignore after the destination checkpoint", async () => {
+		const dir = initRepo();
+		const manager = SessionManager.inMemory(dir);
+		writeFileSync(join(dir, "local.cfg"), "v1\n");
+		const start = await turn(dir, manager, "base\n");
+		writeFileSync(join(dir, ".gitignore"), "local.cfg\n");
+		writeFileSync(join(dir, "local.cfg"), "v2\n");
+		const later = await turn(dir, manager, "later\n");
+
+		const there = await navigate(dir, manager, start, TREE_RESTORE_ORIGINAL_CHOICE);
+		expect(there.prompts[0]).toContain("M local.cfg");
+		expect(readFileSync(join(dir, "local.cfg"), "utf8")).toBe("v1\n");
+		const back = await navigate(dir, manager, later, TREE_RESTORE_LATEST_CHOICE);
+		expect(back.notifications.some((message) => message.startsWith("Restored"))).toBe(true);
+		expect(readFileSync(join(dir, "local.cfg"), "utf8")).toBe("v2\n");
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("later\n");
+	});
+
+	it("leaves a secret-looking file it cannot capture as it is and says so", async () => {
+		const dir = initRepo();
+		const manager = SessionManager.inMemory(dir);
+		writeFileSync(join(dir, ".env"), "TOKEN=old\n");
+		git(dir, ["add", "-f", ".env"]);
+		const start = await turn(dir, manager, "base\n");
+		git(dir, ["rm", "--cached", "-q", ".env"]);
+		writeFileSync(join(dir, ".env"), "TOKEN=new\n");
+		await turn(dir, manager, "later\n");
+
+		const result = await navigate(dir, manager, start, TREE_RESTORE_ORIGINAL_CHOICE);
+		expect(readFileSync(join(dir, ".env"), "utf8")).toBe("TOKEN=new\n");
+		expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("base\n");
+		expect(result.notifications.some((message) => message.includes("left 1 file(s) as they are"))).toBe(true);
 	});
 
 	it("reports unattributed changes instead of overwriting them without confirmation", async () => {

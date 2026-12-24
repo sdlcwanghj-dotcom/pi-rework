@@ -10,9 +10,12 @@
 import type { ChildProcess } from "node:child_process";
 import {
 	chmodSync,
+	copyFileSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
+	readlinkSync,
 	realpathSync,
 	renameSync,
 	rmdirSync,
@@ -124,6 +127,15 @@ export interface GitFileChange {
 export interface GitRestoreResult {
 	written: string[];
 	deleted: string[];
+	/** Paths left as they are on disk because the current tree does not hold their content. */
+	kept: string[];
+}
+
+/** One file a restore writes from the target tree. */
+interface TreeFile {
+	path: string;
+	mode: string;
+	oid: string;
 }
 
 /** Whether `value` is a full SHA-1 or SHA-256 object id. Session records are untrusted input. */
@@ -149,10 +161,11 @@ export class GitCheckpointStore {
 	/**
 	 * Capture the current working tree of `repo` into a tree object through a temporary index.
 	 * Tracked files and untracked files that git does not ignore are captured; excluded dependency
-	 * and secret paths are skipped.
+	 * and secret paths are skipped. `alsoPaths` names files to capture even when git ignores them now,
+	 * so a restore that overwrites them can be undone; secret-looking ones are still skipped.
 	 */
-	async snapshot(repo: GitRepository): Promise<GitSnapshot> {
-		const files = await this.listWorkspaceFiles(repo);
+	async snapshot(repo: GitRepository, alsoPaths: readonly string[] = []): Promise<GitSnapshot> {
+		const files = await this.listWorkspaceFiles(repo, alsoPaths);
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-git-checkpoint-"));
 		const indexFile = join(tempDir, "index");
 		const env = { GIT_INDEX_FILE: indexFile };
@@ -274,56 +287,61 @@ export class GitCheckpointStore {
 		return [...changed].sort();
 	}
 
+	/** Worktree-root-relative POSIX paths of the files a captured tree holds. */
+	async treePaths(repo: GitRepository, tree: string): Promise<string[]> {
+		return [...(await this.listTreeEntries(repo, tree)).keys()];
+	}
+
 	/**
 	 * Make the working tree files match `targetTree`, comparing against `currentTree`.
-	 * Only files captured in those trees are written or removed: ignored files, excluded paths, and
-	 * anything outside the captured scope stay untouched. The git index and refs are not modified.
+	 * A file `currentTree` does not hold is never overwritten, and a file git ignores now is never
+	 * deleted. Excluded paths and anything outside the captured scope stay untouched. The git index
+	 * and refs are not modified.
 	 */
 	async restoreTree(repo: GitRepository, currentTree: string, targetTree: string): Promise<GitRestoreResult> {
-		const [currentEntries, targetEntries] = await Promise.all([
+		const [currentEntries, targetEntries, workspaceFiles] = await Promise.all([
 			this.listTreeEntries(repo, currentTree),
 			this.listTreeEntries(repo, targetTree),
+			this.listWorkspaceFiles(repo),
 		]);
 
-		const deletions = [...currentEntries.keys()].filter((path) => !targetEntries.has(path));
-		const writes: Array<{ path: string; mode: string; oid: string }> = [];
+		const deletable = new Set(workspaceFiles);
+		const deletions = [...currentEntries.keys()].filter((path) => !targetEntries.has(path) && deletable.has(path));
+		const writes: TreeFile[] = [];
+		const attributes: TreeFile[] = [];
 		for (const [path, target] of targetEntries) {
+			const file: TreeFile = { path, mode: target.mode, oid: target.oid };
 			const current = currentEntries.get(path);
-			if (!current || current.oid !== target.oid || current.mode !== target.mode) {
-				writes.push({ path, mode: target.mode, oid: target.oid });
-			}
+			if (!current || current.oid !== target.oid || current.mode !== target.mode) writes.push(file);
+			else if (path === ".gitattributes" || path.endsWith("/.gitattributes")) attributes.push(file);
 		}
 
-		const deleted: string[] = [];
-		for (const path of deletions) {
-			const full = resolveTreePath(repo.toplevel, path);
-			const stat = lstatIfExists(full);
-			if (!stat) {
-				deleted.push(path);
-				continue;
-			}
-			if (stat.isDirectory()) {
-				try {
-					rmdirSync(full);
-				} catch {
-					throw new Error(`Cannot remove directory to restore checkpoint: ${path}`);
-				}
-			} else {
+		const stagingRoot = mkdtempSync(join(tmpdir(), "pi-git-restore-"));
+		try {
+			// Check everything out first: a missing object or a failing filter then changes no file.
+			const staged = await this.stageFiles(repo, stagingRoot, writes, attributes);
+
+			for (const path of deletions) {
+				const full = resolveTreePath(repo.toplevel, path);
 				unlinkSync(full);
+				pruneEmptyParents(dirname(full), repo.toplevel);
 			}
-			pruneEmptyParents(dirname(full), repo.toplevel);
-			deleted.push(path);
-		}
 
-		const blobs = await this.readBlobs(repo, [...new Set(writes.map((write) => write.oid))]);
-		const written: string[] = [];
-		for (const write of writes) {
-			const content = blobs.get(write.oid);
-			if (!content) throw new Error(`Checkpoint blob is missing from the object database: ${write.oid}`);
-			writeTreeFile(repo.toplevel, write.path, write.mode, content);
-			written.push(write.path);
+			const written: string[] = [];
+			const kept: string[] = [];
+			for (const write of writes) {
+				const existing = lstatIfExists(resolveTreePath(repo.toplevel, write.path));
+				if (existing && !existing.isDirectory() && !currentEntries.has(write.path)) {
+					kept.push(write.path);
+					continue;
+				}
+				writeTreeFile(repo.toplevel, write.path, write.mode, readStagedFile(staged, write.path));
+				written.push(write.path);
+			}
+			return { written, deleted: deletions, kept };
+		} finally {
+			rmSync(stagingRoot, { recursive: true, force: true });
 		}
-		return { written, deleted };
 	}
 
 	/**
@@ -366,8 +384,11 @@ export class GitCheckpointStore {
 		return lost.filter((path) => !path.split("/").some((segment) => REGENERATED_DIRECTORY_SEGMENTS.has(segment)));
 	}
 
-	/** Files inside `repo.scope` that the next snapshot captures, as worktree-root-relative POSIX paths. */
-	private async listWorkspaceFiles(repo: GitRepository): Promise<string[]> {
+	/**
+	 * Files inside `repo.scope` that a snapshot with `alsoPaths` captures, as worktree-root-relative
+	 * POSIX paths.
+	 */
+	private async listWorkspaceFiles(repo: GitRepository, alsoPaths: readonly string[] = []): Promise<string[]> {
 		const [tracked, untracked] = await Promise.all([
 			runGit(repo.toplevel, ["ls-files", "-z", "-c"]),
 			runGit(repo.toplevel, ["ls-files", "-z", "-o", "--exclude-standard"]),
@@ -381,6 +402,12 @@ export class GitCheckpointStore {
 		}
 		for (const path of splitNul(untracked.stdout.toString("utf8"))) {
 			if (inScope(path, repo.scope) && !isExcludedUntrackedPath(path)) paths.add(path);
+		}
+		for (const path of alsoPaths) {
+			if (paths.has(path) || !inScope(path, repo.scope) || isExcludedUntrackedPath(path)) continue;
+			// Git refuses to add a path that a symlinked directory leads to.
+			const parent = dirname(resolveTreePath(repo.toplevel, path));
+			if (canonicalPathWithMissing(parent) === parent) paths.add(path);
 		}
 
 		const files: string[] = [];
@@ -410,50 +437,68 @@ export class GitCheckpointStore {
 		return entries;
 	}
 
-	/** Read blob contents for `oids` in one `git cat-file --batch` call. */
-	private async readBlobs(repo: GitRepository, oids: readonly string[]): Promise<Map<string, Buffer>> {
-		const blobs = new Map<string, Buffer>();
-		if (oids.length === 0) return blobs;
-		const result = await runGit(repo.toplevel, ["cat-file", "--batch"], {
-			input: Buffer.from(`${oids.join("\n")}\n`, "utf8"),
+	/**
+	 * Check `writes` out into a scratch worktree under `stagingRoot` and return its path. Git does the
+	 * checkout, so line endings and smudge filters (Git LFS) apply as in a normal checkout, by the
+	 * target tree's own attribute files: `attributes` holds those that `writes` does not.
+	 */
+	private async stageFiles(
+		repo: GitRepository,
+		stagingRoot: string,
+		writes: readonly TreeFile[],
+		attributes: readonly TreeFile[],
+	): Promise<string> {
+		const worktree = join(stagingRoot, "worktree");
+		mkdirSync(worktree);
+		if (writes.length === 0) return worktree;
+		// Attribute files above the session's subtree apply to it but are not part of the tree.
+		const segments = repo.scope === "" ? [] : repo.scope.split("/");
+		for (let depth = 0; depth < segments.length; depth++) {
+			const source = join(repo.toplevel, ...segments.slice(0, depth), ".gitattributes");
+			const directory = join(worktree, ...segments.slice(0, depth));
+			mkdirSync(directory, { recursive: true });
+			if (lstatIfExists(source)?.isFile()) copyFileSync(source, join(directory, ".gitattributes"));
+		}
+
+		const gitDir = await runGit(repo.toplevel, ["rev-parse", "--absolute-git-dir"]);
+		if (gitDir.code !== 0) throw gitError("rev-parse", gitDir.stderr);
+		const env = {
+			GIT_DIR: gitDir.stdout.toString("utf8").trim(),
+			GIT_WORK_TREE: worktree,
+			GIT_INDEX_FILE: join(stagingRoot, "index"),
+		};
+		const records = [...writes, ...attributes].map((file) => `${file.mode} ${file.oid}\t${file.path}\0`);
+		const index = await runGit(worktree, ["update-index", "-z", "--index-info"], {
+			env,
+			input: Buffer.from(records.join(""), "utf8"),
 		});
-		if (result.code !== 0) throw gitError("cat-file --batch", result.stderr);
-		const output = result.stdout;
-		let offset = 0;
-		while (offset < output.length) {
-			const newline = output.indexOf(0x0a, offset);
-			if (newline < 0) break;
-			const header = output.subarray(offset, newline).toString("utf8");
-			const [oid, type, sizeText] = header.split(" ");
-			if (!oid || !type || !sizeText) break;
-			if (type !== "blob") throw new Error(`Checkpoint object ${oid} is a ${type}, not a blob`);
-			const size = Number(sizeText);
-			if (!Number.isFinite(size)) break;
-			const start = newline + 1;
-			const end = start + size;
-			blobs.set(oid, output.subarray(start, end));
-			offset = end + 1;
+		if (index.code !== 0) throw gitError("update-index", index.stderr);
+		const checkout = await runGit(worktree, ["checkout-index", "--all", "--force"], { env });
+		if (checkout.code !== 0) throw gitError("checkout-index", checkout.stderr);
+		for (const write of writes) {
+			if (!lstatIfExists(resolveTreePath(worktree, write.path))) {
+				throw new Error(`Git did not check out ${write.path} from the checkpoint`);
+			}
 		}
-		for (const oid of oids) {
-			if (!blobs.has(oid)) throw new Error(`Checkpoint blob is missing from the object database: ${oid}`);
-		}
-		return blobs;
+		return worktree;
 	}
 }
 
-interface GitRunResult {
+/** What one git command printed and how it exited. */
+export interface GitRunResult {
 	code: number;
 	stdout: Buffer;
 	stderr: string;
 }
 
-interface GitRunOptions {
+/** Extra environment and standard input of one git command. */
+export interface GitRunOptions {
 	input?: Buffer;
 	env?: NodeJS.ProcessEnv;
 }
 
 /** Run a git plumbing command against `cwd` without a shell, collecting binary stdout. */
-async function runGit(cwd: string, args: string[], options?: GitRunOptions): Promise<GitRunResult> {
+export async function runGit(cwd: string, args: string[], options?: GitRunOptions): Promise<GitRunResult> {
 	let child: ChildProcess;
 	try {
 		child = spawnProcess("git", ["-C", cwd, ...args], {
@@ -555,6 +600,12 @@ function pruneEmptyParents(directory: string, stopAt: string): void {
 		if (parent === current) return;
 		current = parent;
 	}
+}
+
+/** Content of a checked out file, or the target of a checked out symlink. */
+function readStagedFile(worktree: string, path: string): Buffer {
+	const full = resolveTreePath(worktree, path);
+	return lstatSync(full).isSymbolicLink() ? Buffer.from(readlinkSync(full), "utf8") : readFileSync(full);
 }
 
 function writeTreeFile(toplevel: string, path: string, mode: string, content: Buffer): void {

@@ -49,6 +49,10 @@ When you leave a branch, Pi can summarize it and attach that summary to the bran
 
 When the session's working directory is inside a git worktree, `/tree` also rewinds file state. Pi first saves the current workspace as a checkpoint, then shows the files that would change and asks before restoring the destination checkpoint. The checkpoint includes tracked files and untracked files that git does not ignore. It excludes ignored files, dependency directories, and secret-looking untracked files. Changes that another session or the user made outside this session are listed before confirmation. If the workspace changes while the prompt is open, Pi does not overwrite it.
 
+Pi keeps two file states for a point in the conversation: the original files, from when the conversation first reached it, and the latest files, from the last time you were there. When they differ, for example because you edited files there before starting another branch, the prompt offers both. Restore the original files to start several branches from the same state.
+
+A file that was captured earlier but that git ignores now is saved before a restore overwrites it, so navigating back brings it back. If it looks like a secret, Pi leaves it as it is and says so. Restored files go through git's checkout conversion, so line endings and Git LFS files come back as git would check them out.
+
 Restoring files does not move `HEAD`, switch branches, or change the git index. Pi stores checkpoints as unreferenced commits in the repository's object database and links them to the session from hidden `pi.git-checkpoint` entries. Outside a git worktree, `/tree` still navigates the conversation and reports that file rewind is unavailable.
 
 For the persisted tree and entry types, see [Session Format](session-format.md).
