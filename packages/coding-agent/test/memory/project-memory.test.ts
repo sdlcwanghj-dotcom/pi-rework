@@ -1,8 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	appendProjectMemoryNote,
+	appendProjectMemorySuggestion,
+	type ProjectMemoryFileCache,
 	parseProjectMemorySuggestions,
 	readProjectMemory,
 	renderProjectMemory,
@@ -62,6 +65,61 @@ describe("project memory", () => {
 		const loaded = readProjectMemory(cwd, true);
 		expect(loaded.memory.notes).toBe("Use rg.");
 		expect(loaded.memory.suggestions).toHaveLength(1);
+		expect(loaded.diagnostics).toEqual([]);
+	});
+});
+
+describe("project memory budget", () => {
+	it("leaves out the oldest suggestions first and says where the rest are", () => {
+		const suggestions = ["old", "middle", "new"].map((name) => ({
+			text: `${name} ${"x".repeat(300)}`,
+			source: "src/a.ts",
+			date: "2026-03-04",
+		}));
+		const text = renderProjectMemory({ suggestions }, 200);
+		expect(text).not.toContain("old x");
+		expect(text).toContain("new x");
+		expect(text).toContain("older suggestion(s) not shown; see .pi/memory-suggestions.jsonl");
+	});
+
+	it("truncates notes that alone exceed the budget and points at the file", () => {
+		const text = renderProjectMemory({ notes: "n".repeat(2000), suggestions: [] }, 100);
+		expect(text.length).toBeLessThan(600);
+		expect(text).toContain("read .pi/memory.md for the rest");
+	});
+});
+
+describe("project memory file cache", () => {
+	it("reuses file contents while the stat is unchanged", () => {
+		const cwd = tempDir();
+		mkdirSync(join(cwd, ".pi"));
+		const notesPath = join(cwd, ".pi/memory.md");
+		writeFileSync(notesPath, "Use rg.\n");
+		const cache: ProjectMemoryFileCache = new Map();
+		readProjectMemory(cwd, true, cache);
+		const entry = cache.get(notesPath);
+		if (!entry) throw new Error("expected a cache entry");
+		// Planted contents are returned only if the file is not read again.
+		cache.set(notesPath, { ...entry, content: "planted" });
+		expect(readProjectMemory(cwd, true, cache).memory.notes).toBe("planted");
+		writeFileSync(notesPath, "Use fd as well.\n");
+		expect(readProjectMemory(cwd, true, cache).memory.notes).toBe("Use fd as well.");
+	});
+});
+
+describe("project memory writes", () => {
+	it("appends notes as list items and suggestions as valid JSONL lines", () => {
+		const cwd = tempDir();
+		appendProjectMemoryNote(cwd, "Build with npm run build.");
+		appendProjectMemoryNote(cwd, "  Tests need Node 26.  ");
+		expect(readFileSync(join(cwd, ".pi/memory.md"), "utf8")).toBe(
+			"- Build with npm run build.\n- Tests need Node 26.\n",
+		);
+		appendProjectMemorySuggestion(cwd, { text: "Cache key is stable", source: "src/cache.ts", date: "2026-03-04" });
+		const loaded = readProjectMemory(cwd, true);
+		expect(loaded.memory.suggestions).toEqual([
+			{ text: "Cache key is stable", source: "src/cache.ts", date: "2026-03-04" },
+		]);
 		expect(loaded.diagnostics).toEqual([]);
 	});
 });

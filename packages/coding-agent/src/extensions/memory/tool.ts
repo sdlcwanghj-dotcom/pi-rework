@@ -7,17 +7,17 @@
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
 import {
+	isPartialFingerprint,
 	readTaskMemory,
 	refreshTaskMemoryStaleness,
 	renderTaskFacts,
 	renderTaskState,
 	TASK_MEMORY_ENTRY_TYPE,
+	TASK_MEMORY_TOOL_NAME,
 	type TaskMemorySnapshot,
 	type TaskMemoryUpdate,
 	updateTaskMemory,
 } from "../../core/memory/task-memory.ts";
-
-export const TASK_MEMORY_TOOL_NAME = "task_memory";
 
 const taskStateSchema = Type.Object({
 	goal: Type.Optional(Type.String({ description: "Current task goal. Empty clears it." })),
@@ -73,9 +73,17 @@ function summarize(snapshot: TaskMemorySnapshot): string {
 	const verified = snapshot.facts.filter((fact) => fact.status === "verified").length;
 	const stale = snapshot.facts.filter((fact) => fact.status === "stale").length;
 	const unverified = snapshot.facts.length - verified - stale;
+	const partial = snapshot.facts.flatMap((fact) =>
+		fact.sources.filter(isPartialFingerprint).map((source) => `${fact.id}: ${source.path}`),
+	);
 	return [
 		`Recorded ${snapshot.task.constraints.length} constraint(s) and ${snapshot.facts.length} fact(s).`,
 		`Facts: ${verified} verified, ${unverified} unverified, ${stale} stale.`,
+		...(partial.length > 0
+			? [
+					`These directory sources are too large to fingerprint fully, so changes outside Pi's own tools may go unnoticed; name smaller sources: ${partial.join(", ")}`,
+				]
+			: []),
 		"Task state:",
 		renderTaskState(snapshot),
 		"Facts:",
@@ -95,9 +103,12 @@ export function createTaskMemoryToolDefinition(
 		promptGuidelines: [
 			"Record durable constraints and verified facts with task_memory instead of relying on the summary",
 			"Give every task_memory fact its source file or directory; verify a stale fact before relying on it",
+			"When the user adds, changes, or corrects a rule, update task_memory constraints in the same turn and keep every rule still in force: after compaction the stored record may be the only copy",
 		],
 		parameters: taskMemorySchema,
-		// Session state only. It reads no project files.
+		// Session state only: it writes no project file. Without a capability the default policy would
+		// ask before every call and refuse every call where no one can answer.
+		capabilities: ["read"],
 		fileEffects: { read: [], modified: [] },
 		async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
 			const branch = ctx.sessionManager.getBranch();

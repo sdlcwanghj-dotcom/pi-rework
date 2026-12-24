@@ -24,7 +24,14 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
-import { type RecordedFileEffects, readRecordedFileEffects } from "../memory/task-memory.ts";
+import {
+	type RecordedFileEffects,
+	readRecordedFileEffects,
+	readTaskMemory,
+	renderTaskFacts,
+	renderTaskState,
+	type TaskMemorySnapshot,
+} from "../memory/task-memory.ts";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -656,6 +663,16 @@ export async function completeSummarization(
 }
 
 /**
+ * Added when the branch has task memory. That record is re-injected verbatim after compaction, so
+ * repeating it in the summary only costs tokens and lets two copies drift apart.
+ */
+// The stored record can be incomplete or out of date (the model wrote it, the user corrected a rule
+// later); the summary is the only other copy, so it keeps what the record lacks or got wrong.
+const STORED_TASK_MEMORY_INSTRUCTIONS = `The <stored-task-memory> block is kept outside this summary and shown to the model verbatim after compaction. Do not repeat items it already holds correctly. Compare it with the conversation: under "Goal" and "Constraints & Preferences", write "(see stored task memory)" and then list every goal, rule, or preference from the user that the stored record lacks, and every one the conversation changed or corrected later, with its current value and a note that it replaces the stored one.`;
+
+const STORED_TASK_MEMORY_TURN_PREFIX_INSTRUCTIONS = `The <stored-task-memory> block is kept outside this checkpoint and shown to the model verbatim. Do not repeat items it already holds correctly; do state any rule from the user that it lacks or that this turn changed.`;
+
+/**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
  */
@@ -727,12 +744,14 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	taskMemory?: string,
 ): Promise<{ text: string; usage: Usage }> {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
+	if (taskMemory) basePrompt = `${basePrompt}\n\n${STORED_TASK_MEMORY_INSTRUCTIONS}`;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
@@ -744,6 +763,7 @@ export async function generateSummaryWithUsage(
 	if (previousSummary) {
 		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
 	}
+	if (taskMemory) promptText += `<stored-task-memory>\n${taskMemory}\n</stored-task-memory>\n\n`;
 	promptText += basePrompt;
 
 	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
@@ -790,6 +810,8 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** The branch's task memory as the prompt renders it, when it holds anything. */
+	taskMemory?: string;
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -930,6 +952,7 @@ export function prepareCompaction(
 		}
 	}
 
+	const taskMemory = renderStoredTaskMemory(readTaskMemory(pathEntries));
 	return {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -939,7 +962,23 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
+		...(taskMemory ? { taskMemory } : {}),
 	};
+}
+
+/** The task memory block for the summarizer, or undefined when the record is empty. */
+function renderStoredTaskMemory(snapshot: TaskMemorySnapshot): string | undefined {
+	const { task, facts } = snapshot;
+	const empty =
+		!task.goal &&
+		!task.progress &&
+		task.constraints.length === 0 &&
+		task.acceptance.length === 0 &&
+		task.blockers.length === 0 &&
+		task.openQuestions.length === 0 &&
+		facts.length === 0;
+	if (empty) return undefined;
+	return `${renderTaskState(snapshot)}\nFacts:\n${renderTaskFacts(snapshot)}`;
 }
 
 // ============================================================================
@@ -991,6 +1030,7 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		taskMemory,
 	} = preparation;
 
 	// Generate summaries and merge into one
@@ -1016,6 +1056,7 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				taskMemory,
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
@@ -1033,6 +1074,7 @@ export async function compact(
 			callbacks,
 			sessionId,
 			customInstructions,
+			taskMemory,
 		);
 		// Merge into single summary
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
@@ -1054,6 +1096,7 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			taskMemory,
 		);
 		summary = result.text;
 		summaryUsage = result.usage;
@@ -1092,13 +1135,17 @@ async function generateTurnPrefixSummary(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	customInstructions?: string,
+	taskMemory?: string,
 ): Promise<{ text: string; usage: Usage }> {
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
-	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	let promptText = `# Conversation\n${conversationText}\n\n`;
+	if (taskMemory) promptText += `<stored-task-memory>\n${taskMemory}\n</stored-task-memory>\n\n`;
+	promptText += `# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	if (customInstructions) {
 		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
 	}
+	if (taskMemory) promptText = `${promptText}\n\n${STORED_TASK_MEMORY_TURN_PREFIX_INSTRUCTIONS}`;
 
 	const response = await completeSummarization(
 		model,

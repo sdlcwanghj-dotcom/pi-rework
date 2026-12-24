@@ -212,7 +212,13 @@ Pi stores structured task state and facts as `pi.memory.task` custom entries on 
 {"type":"custom","id":"n4o5p6q7","parentId":"m3n4o5p6","timestamp":"2024-12-03T14:37:00.000Z","customType":"pi.memory.task","data":{"version":1,"updatedAt":"2024-12-03T14:37:00.000Z","task":{"goal":"Fix the parser","constraints":["Keep the public API"],"acceptance":["npm run check"],"blockers":[],"openQuestions":[]},"facts":[{"id":"f1","statement":"The parser rejects empty input","sources":[{"path":"src/parser.ts","kind":"file","fingerprint":"sha256:..."}],"status":"verified","verifiedBy":"read src/parser.ts","verifiedAt":"2024-12-03T14:37:00.000Z"}]}}
 ```
 
+The `task_facts` section has a budget of about 2000 tokens. Over it, Pi leaves out the oldest stale facts first, then unverified ones, then verified ones, and names the omitted ids in one line; they stay stored in the snapshot.
+
+When a tool call's file effects are unknown, Pi fingerprints the sources of every verified fact again and marks stale only the facts whose sources changed. A directory source with more than 1000 entries is fingerprinted only partly (`partial:` prefix); such a fact still goes stale after any call with unknown effects, because a recheck cannot clear it.
+
 Entries written before the `version` field existed are read as version 1. A stored `verified` fact without a `verifiedBy` value is read as `unverified`. Malformed facts are dropped rather than stopping session loading.
+
+The `propose_memory` tool records a proposed project note as a `pi.memory.proposal` custom entry (`id`, `text`, `source`, `date`). It writes no project file. `/remember` lists the proposals without a resolution and records the user's choice for each as a `pi.memory.proposal-resolution` entry (`id`, `outcome`: `note`, `suggestion`, or `discarded`).
 
 Pi records the files one tool call read or modified as `pi.memory.file-effects` custom entries. These entries are keyed by `toolCallId` and preserve the call origin, so compaction and branch summarization can include bash, MCP, nested `ctx.executeTool()`, and child-agent effects instead of relying only on `read`/`write`/`edit` arguments.
 
